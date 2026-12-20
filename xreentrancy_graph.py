@@ -5,9 +5,9 @@ Structural heterogeneous graph builder for cross-contract reentrancy.
 
 This implements the base schema:
   Nodes: Contract, Function, StateVariable, ExternalCallSite
-  Edges: HAS_FUNCTION, HAS_STATE, CALLS_INTERNAL, CALLS_EXTERNAL,
-         READS, WRITES, INHERITS, INTERFERES, CAN_REENTER,
-         DEFERRED_UPDATE
+  Edges: HAS_FUNCTION, HAS_STATE, INHERITS, CALLS_INTERNAL,
+         HAS_EXTERNAL_CALL, CALLS, READS, WRITES, INTERFERES,
+         CAN_REENTER, DEFERRED_UPDATE
 
 It does NOT yet model:
   - deployed contract instance / proxy storage context
@@ -23,11 +23,46 @@ from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
+
+import compat  # noqa: F401  # must precede torch_geometric imports
 from torch_geometric.data import HeteroData
-from torch_geometric.nn import HGTConv
+from torch_geometric.nn import HGTConv, global_mean_pool
 from slither import Slither
 
 _EXTERNAL_IR_NAMES = {"HighLevelCall", "LowLevelCall", "Send", "Transfer"}
+
+# Canonical graph schema. Every graph produced by ``build()`` contains ALL of
+# these node and edge types (empty tensors when the graph has none), so that
+# graphs can be batched together and consumed by a model built from any
+# graph's metadata:
+#   * ``torch_geometric.data.Batch`` only preserves stores that exist in the
+#     FIRST graph of a batch — a missing store would silently drop another
+#     graph's edges (e.g. CAN_REENTER) or nodes.
+#   * ``HGTConv`` fixes its edge-type parameterization from the metadata it
+#     was constructed with — an unseen edge type raises KeyError.
+NODE_TYPES = ("Contract", "Function", "StateVariable", "ExternalCallSite")
+
+EDGE_TYPES = (
+    ("Contract", "HAS_FUNCTION", "Function"),
+    ("Contract", "HAS_STATE", "StateVariable"),
+    ("Contract", "INHERITS", "Contract"),
+    ("Function", "CALLS_INTERNAL", "Function"),
+    ("Function", "HAS_EXTERNAL_CALL", "ExternalCallSite"),
+    ("ExternalCallSite", "CALLS", "Function"),
+    ("Function", "READS", "StateVariable"),
+    ("Function", "WRITES", "StateVariable"),
+    ("Function", "INTERFERES", "Function"),
+    ("Function", "CAN_REENTER", "Function"),
+    ("ExternalCallSite", "DEFERRED_UPDATE", "StateVariable"),
+)
+
+# Feature dimensions returned by the per-node feature functions in ``build``.
+NODE_FEATURE_DIMS = {
+    "Contract": 6,
+    "Function": 16,
+    "StateVariable": 8,
+    "ExternalCallSite": 8,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -581,39 +616,37 @@ class CrossContractReentrancyGraphBuilder:
             ]
 
         # ------------------------------------------------------------------
-        # 7. Create HeteroData
+        # 7. Create HeteroData (with the full canonical schema)
         # ------------------------------------------------------------------
         data = HeteroData()
 
-        if contracts:
-            data["Contract"].x = torch.tensor(
-                [contract_feature(c) for c in contracts],
-                dtype=torch.float,
-            )
+        # Every node type is always present (possibly with zero rows) so that
+        # batches built from mixed contracts keep a uniform schema.
+        node_rows = {
+            "Contract": [contract_feature(c) for c in contracts],
+            "Function": [function_feature(f) for f in functions],
+            "StateVariable": [state_var_feature(v) for v in state_vars],
+            "ExternalCallSite": [call_site_feature(cs) for cs in call_sites],
+        }
+        for node_type in NODE_TYPES:
+            rows = node_rows[node_type]
+            dim = NODE_FEATURE_DIMS[node_type]
+            if rows:
+                x = torch.tensor(rows, dtype=torch.float)
+                assert x.size(1) == dim, (
+                    f"{node_type} feature dim {x.size(1)} != declared {dim}"
+                )
+            else:
+                x = torch.empty((0, dim), dtype=torch.float)
+            data[node_type].x = x
 
-        if functions:
-            data["Function"].x = torch.tensor(
-                [function_feature(f) for f in functions],
-                dtype=torch.float,
-            )
-
-        if state_vars:
-            data["StateVariable"].x = torch.tensor(
-                [state_var_feature(v) for v in state_vars],
-                dtype=torch.float,
-            )
-
-        if call_sites:
-            data["ExternalCallSite"].x = torch.tensor(
-                [call_site_feature(cs) for cs in call_sites],
-                dtype=torch.float,
-            )
-
-        for edge_type, pairs in edge_pairs.items():
-            if not pairs:
-                continue
-            src_type, rel, dst_type = edge_type
-            edge_index = torch.tensor(pairs, dtype=torch.long).t().contiguous()
+        # Every edge type is always present (possibly empty) — see NODE_TYPES.
+        for src_type, rel, dst_type in EDGE_TYPES:
+            pairs = edge_pairs.get((src_type, rel, dst_type), [])
+            if pairs:
+                edge_index = torch.tensor(pairs, dtype=torch.long).t().contiguous()
+            else:
+                edge_index = torch.empty((2, 0), dtype=torch.long)
             data[src_type, rel, dst_type].edge_index = edge_index
 
         # Optional labels
@@ -694,8 +727,15 @@ class CrossContractReentrancyHGT(torch.nn.Module):
         }
 
         for conv in self.convs:
-            x_dict = conv(x_dict, edge_index_dict)
-            x_dict = {key: value.relu() for key, value in x_dict.items()}
+            out_dict = conv(x_dict, edge_index_dict)
+            # HGTConv only returns node types that are the destination of at
+            # least one edge type (e.g. `Contract` when no INHERITS edges
+            # exist). Carry any dropped types forward unchanged so deeper
+            # layers can still use them as message sources.
+            x_dict = {
+                key: (out_dict[key] if key in out_dict else value).relu()
+                for key, value in x_dict.items()
+            }
 
         return x_dict
 
@@ -704,7 +744,19 @@ class CrossContractReentrancyHGT(torch.nn.Module):
         function_x = x_dict.get("Function")
         if function_x is None or function_x.numel() == 0:
             raise RuntimeError("Graph has no Function nodes.")
-        graph_embedding = function_x.mean(dim=0, keepdim=True)
+        # Pool per graph: a PyG Batch carries a `batch` vector assigning each
+        # Function node to its graph; a plain HeteroData has none and pools to
+        # a single embedding.
+        batch = getattr(data["Function"], "batch", None)
+        if batch is None:
+            graph_embedding = function_x.mean(dim=0, keepdim=True)
+        else:
+            # `ptr` (cumsum of per-graph node counts) yields the true graph
+            # count even when a trailing graph has zero Function nodes, which
+            # `batch.max() + 1` would undercount.
+            ptr = getattr(data["Function"], "ptr", None)
+            size = int(ptr.numel() - 1) if ptr is not None else int(batch.max()) + 1
+            graph_embedding = global_mean_pool(function_x, batch, size=size)
         return self.graph_classifier(graph_embedding)
 
     def forward_edge(

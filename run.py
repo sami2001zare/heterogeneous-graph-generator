@@ -1,5 +1,6 @@
 # run.py
 import torch
+import compat  # noqa: F401  # must precede torch_geometric imports
 from xreentrancy_graph import (
     CrossContractReentrancyGraphBuilder,
     CrossContractReentrancyHGT,

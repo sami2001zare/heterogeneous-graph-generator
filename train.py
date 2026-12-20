@@ -1,11 +1,11 @@
 # train.py
 import torch
+import compat  # noqa: F401  # must precede torch_geometric imports
 import torch.nn.functional as F
 from torch_geometric.loader import DataLoader
 from xreentrancy_graph import (
     CrossContractReentrancyGraphBuilder,
     CrossContractReentrancyHGT,
-    train_graph_level,
 )
 
 paths = [

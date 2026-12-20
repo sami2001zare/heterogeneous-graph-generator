@@ -50,7 +50,33 @@ python train.py
 
 # Or build and save a graph for any target (file / project / address):
 python xreentrancy_graph.py contracts/Vault.sol --out graph.pt
+
+# Visualize a graph (accepts .sol or .pt) as a standalone HTML page:
+python visualize.py contracts/Vault.sol            # writes Vault.html
+python visualize.py graph.pt --out graph.html      # load a saved graph
+python visualize.py contracts/Vault.sol --label 1  # add a graph-level label
+python visualize.py contracts/Vault.sol --serve    # serve on http://0.0.0.0:8765
 ```
+
+## Visualizer (`visualize.py`)
+
+Renders any graph as a **single self-contained HTML file** (Cytoscape.js is
+vendored in `vendor/` and embedded — no network needed to open it).
+
+- **Highlighting:** `CAN_REENTER` edges are red/thick with a dashed animated
+  glow; `DEFERRED_UPDATE` edges are amber/dashed — the two derived relations
+  that matter for reentrancy stand out immediately.
+- **Controls:** search box (dims non-matching nodes, Enter jumps to the
+  first hit), per-relation checkboxes (dense relations like `INTERFERES` are
+  off by default), layout switcher (`cose` / `breadthfirst` / `circle` /
+  `concentric`), PNG export, hover-to-isolate-neighborhood.
+- **Details panel:** click a node or edge to see decoded features —
+  function names, state-variable names, call-site ids, and the boolean/count
+  feature values spelled out (e.g. `can_reenter: yes`).
+- Node labels come from `meta["node_names"]` when present (graphs saved by
+  the current builder); legacy `.pt` files without meta still render with
+  generic `Type #i` labels.
+
 
 `contracts/` contains a vulnerable contract (`Vault.sol`, label 1) and a
 safe counterpart (`SafeVault.sol`, label 0).

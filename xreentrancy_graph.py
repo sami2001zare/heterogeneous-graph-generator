@@ -668,6 +668,13 @@ class CrossContractReentrancyGraphBuilder:
                 state_variable_key(v): i for i, v in enumerate(state_vars)
             },
             "call_sites": call_site_idx,
+            # Display names, ordered by node index (for visualization/labels):
+            "node_names": {
+                "Contract": [_name(c) for c in contracts],
+                "Function": [function_id(f) for f in functions],
+                "StateVariable": [state_variable_key(v) for v in state_vars],
+                "ExternalCallSite": [cs["id"] for cs in call_sites],
+            },
         }
 
         return data, meta

@@ -5,3 +5,5 @@ __pycache__
 # generated artifacts
 *.html
 *.pt
+# …but keep the visualizer page template
+!visualize_template.html

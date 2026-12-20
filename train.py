@@ -9,8 +9,9 @@ from xreentrancy_graph import (
 )
 
 paths = [
-    ("contracts/Vault.sol", 1),      # vulnerable
-    ("contracts/SafeVault.sol", 0),  # safe
+    ("contracts/Vault.sol", 1),            # vulnerable
+    ("contracts/SafeVault.sol", 0),        # safe
+    ("contracts/MilestoneEscrow.sol", 1),  # complex, vulnerable release path
     # ... more
 ]
 

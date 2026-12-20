@@ -28,6 +28,7 @@ from xreentrancy_graph import (
 )
 
 VENDOR_JS = Path(__file__).parent / "vendor" / "cytoscape.min.js"
+TEMPLATE_PATH = Path(__file__).parent / "visualize_template.html"
 
 # Human-readable feature specs, must mirror the feature functions in
 # xreentrancy_graph.py (value kind is either "bool" or the clip cap used
@@ -88,30 +89,68 @@ for _nt, _spec in FEATURE_SPEC.items():
     )
 
 NODE_STYLE = {
-    "Contract": {"color": "#4299e1", "shape": "round-rectangle", "size": 34},
-    "Function": {"color": "#ed8936", "shape": "ellipse", "size": 26},
-    "StateVariable": {"color": "#48bb78", "shape": "diamond", "size": 22},
-    "ExternalCallSite": {"color": "#9f7aea", "shape": "triangle", "size": 24},
-}
-
-EDGE_STYLE: Dict[str, Dict[str, Any]] = {
-    "HAS_FUNCTION": {"color": "#4a5568"},
-    "HAS_STATE": {"color": "#4a5568"},
-    "INHERITS": {"color": "#3182ce", "dash": True},
-    "CALLS_INTERNAL": {"color": "#805ad5"},
-    "HAS_EXTERNAL_CALL": {"color": "#319795"},
-    "CALLS": {"color": "#319795"},
-    "READS": {"color": "#38a169"},
-    "WRITES": {"color": "#d69e2e"},
-    "INTERFERES": {"color": "#b83280"},
-    "CAN_REENTER": {"color": "#f56565", "width": 3.2, "label": "CAN_REENTER"},
-    "DEFERRED_UPDATE": {
-        "color": "#ed8936",
-        "width": 2.4,
-        "dash": True,
-        "label": "DEFERRED_UPDATE",
+    "Contract": {
+        "color": "#4299e1", "shape": "round-rectangle", "size": 42,
+        "desc": "Top-level contract, interface or library",
+    },
+    "Function": {
+        "color": "#ed8936", "shape": "ellipse", "size": 30,
+        "desc": "Function, constructor, modifier, receive or fallback",
+    },
+    "StateVariable": {
+        "color": "#48bb78", "shape": "diamond", "size": 26,
+        "desc": "State variable declared by a contract",
+    },
+    "ExternalCallSite": {
+        "color": "#9f7aea", "shape": "triangle", "size": 28,
+        "desc": "One external call inside a function body",
     },
 }
+
+# short: label drawn on the canvas by default ("" = unlabeled).
+# all:   label used when "Show all edge labels" is ticked.
+EDGE_STYLE: Dict[str, Dict[str, Any]] = {
+    "HAS_FUNCTION": {
+        "color": "#4a5568", "group": "containment", "short": "", "all": "declares fn",
+    },
+    "HAS_STATE": {
+        "color": "#4a5568", "group": "containment", "short": "", "all": "declares var",
+    },
+    "HAS_EXTERNAL_CALL": {
+        "color": "#4a5568", "group": "containment", "short": "", "all": "declares call",
+    },
+    "INHERITS": {
+        "color": "#3182ce", "dash": True, "group": "calls",
+        "short": "inherits", "all": "inherits",
+    },
+    "CALLS_INTERNAL": {
+        "color": "#805ad5", "group": "calls",
+        "short": "internal call", "all": "internal call",
+    },
+    "CALLS": {
+        "color": "#319795", "group": "calls", "short": "calls", "all": "calls",
+    },
+    "READS": {"color": "#38a169", "group": "data", "short": "", "all": "reads"},
+    "WRITES": {"color": "#d69e2e", "group": "data", "short": "", "all": "writes"},
+    "INTERFERES": {"color": "#b83280", "group": "data", "short": "", "all": "interferes"},
+    "CAN_REENTER": {
+        "color": "#f56565", "width": 3.4, "group": "derived",
+        "short": "can re-enter", "all": "can re-enter",
+    },
+    "DEFERRED_UPDATE": {
+        "color": "#ed8936", "width": 2.6, "dash": True, "group": "derived",
+        "short": "deferred write", "all": "deferred write",
+    },
+}
+
+# Legend grouping for the relation toggles (order matters: GROUP_ORDER below).
+REL_GROUPS = {
+    "derived": "Derived — reentrancy signals",
+    "calls": "Call structure",
+    "containment": "Containment",
+    "data": "Data flow (dense)",
+}
+GROUP_ORDER = ["derived", "calls", "containment", "data"]
 
 # Relations hidden until the user ticks them (keeps the first view readable).
 DEFAULT_OFF = {"READS", "WRITES", "INTERFERES"}
@@ -245,397 +284,24 @@ def extract(data: Any, meta: Optional[Dict]) -> Dict[str, Any]:
 # HTML rendering
 # ---------------------------------------------------------------------------
 
-TEMPLATE = r"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>__TITLE__</title>
-<style>
-  :root {
-    --bg: #0f1218; --panel: #161b26; --border: #2a3242;
-    --text: #e2e8f0; --muted: #8b97ab; --accent: #63b3ed;
-  }
-  * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
-  body {
-    display: flex; flex-direction: column;
-    background: var(--bg); color: var(--text);
-    font: 13px/1.45 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  }
-  header {
-    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-    padding: 10px 16px; background: var(--panel);
-    border-bottom: 1px solid var(--border);
-  }
-  header h1 { font-size: 14px; margin: 0; font-weight: 600; }
-  .badge {
-    padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
-    border: 1px solid var(--border); color: var(--muted);
-  }
-  .badge.vulnerable { background: #3a1520; color: #fc8181; border-color: #742a2a; }
-  .badge.safe { background: #12301f; color: #68d391; border-color: #276749; }
-  .stats { color: var(--muted); font-size: 12px; }
-  .spacer { flex: 1; }
-  button {
-    background: #222a3a; color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer;
-  }
-  button:hover { border-color: var(--accent); }
-  #main { display: flex; flex: 1; min-height: 0; }
-  #side {
-    width: 310px; min-width: 310px; overflow-y: auto;
-    background: var(--panel); border-right: 1px solid var(--border);
-    padding: 12px 14px;
-  }
-  #cy { flex: 1; min-width: 0; }
-  h2 {
-    font-size: 11px; text-transform: uppercase; letter-spacing: .07em;
-    color: var(--muted); margin: 16px 0 8px;
-  }
-  h2:first-child { margin-top: 0; }
-  #search {
-    width: 100%; padding: 7px 9px; border-radius: 6px;
-    border: 1px solid var(--border); background: var(--bg);
-    color: var(--text); font-size: 13px;
-  }
-  #search:focus { outline: none; border-color: var(--accent); }
-  .legend-row, .toggle-row {
-    display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 12.5px;
-  }
-  .swatch {
-    width: 12px; height: 12px; border-radius: 3px; flex: none;
-    border: 1px solid rgba(255,255,255,.18);
-  }
-  .line-swatch {
-    width: 16px; height: 0; border-top: 3px solid; flex: none; border-radius: 2px;
-  }
-  .count { margin-left: auto; color: var(--muted); font-size: 11px; }
-  .toggle-row input { accent-color: var(--accent); cursor: pointer; }
-  .toggle-row label { cursor: pointer; flex: 1; }
-  #details {
-    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 12px; min-height: 90px; font-size: 12.5px;
-  }
-  #details .kind {
-    display: inline-block; padding: 1px 8px; border-radius: 999px;
-    font-size: 10.5px; font-weight: 700; letter-spacing: .04em;
-    color: #0f1218; margin-bottom: 6px;
-  }
-  #details .name { word-break: break-all; font-weight: 600; margin-bottom: 4px; }
-  #details .desc { color: var(--muted); margin: 6px 0; }
-  #details table { border-collapse: collapse; width: 100%; margin-top: 4px; }
-  #details td { padding: 2px 0; vertical-align: top; }
-  #details td:first-child { color: var(--muted); padding-right: 10px; }
-  #details td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
-  #details .empty { color: var(--muted); font-style: italic; }
-  .hint { color: var(--muted); font-size: 11.5px; margin-top: 6px; }
-</style>
-</head>
-<body>
-<header>
-  <h1>__TITLE__</h1>
-  <span id="label-badge" class="badge"></span>
-  <span id="stats" class="stats"></span>
-  <span class="spacer"></span>
-  <button data-layout="cose">Force</button>
-  <button data-layout="breadthfirst">Hierarchical</button>
-  <button data-layout="circle">Circle</button>
-  <button data-layout="concentric">Concentric</button>
-  <button id="fit">Fit</button>
-  <button id="png">Export PNG</button>
-</header>
-<div id="main">
-  <aside id="side">
-    <h2>Search</h2>
-    <input id="search" type="search" placeholder="Filter nodes by name…" autocomplete="off">
-    <div class="hint">Hover a node to spotlight its neighborhood; click for details.</div>
-
-    <h2>Node types</h2>
-    <div id="node-legend"></div>
-
-    <h2>Edge relations</h2>
-    <div id="edge-toggles"></div>
-
-    <h2>Details</h2>
-    <div id="details"><span class="empty">Select a node or an edge.</span></div>
-  </aside>
-  <div id="cy"></div>
-</div>
-
-<script>
-/*__CYTOSCAPE__*/
-</script>
-<script>
-// __APP_START__
-const CFG = /*__CFG_JSON__*/;
-
-const NODE_STYLE = CFG.nodeStyle;
-const EDGE_STYLE = CFG.edgeStyle;
-const REL_DESC = CFG.relDesc;
-
-/* ---------- elements ---------- */
-const elements = {
-  nodes: CFG.graph.nodes.map(n => ({
-    data: { id: n.id, label: n.label, name: n.name, ntype: n.type },
-  })),
-  edges: CFG.graph.edges.map((e, i) => ({
-    data: { id: "e" + i, source: e.s, target: e.t, rel: e.rel },
-  })),
-};
-
-/* ---------- style ---------- */
-const style = [
-  {
-    selector: "node",
-    style: {
-      label: "data(label)",
-      "text-valign": "bottom",
-      "text-halign": "center",
-      "text-margin-y": 6,
-      "text-wrap": "wrap",
-      "text-max-width": 130,
-      "font-size": 9.5,
-      color: "#e2e8f0",
-      "text-outline-color": "#0f1218",
-      "text-outline-width": 2.5,
-      "background-color": "#718096",
-      width: 24, height: 24,
-      "border-width": 0,
-    },
-  },
-  {
-    selector: "edge",
-    style: {
-      width: 1.4,
-      "line-color": "#4a5568",
-      "target-arrow-color": "#4a5568",
-      "target-arrow-shape": "triangle",
-      "arrow-scale": 0.7,
-      "curve-style": "bezier",
-      opacity: 0.92,
-      label: "",
-      "font-size": 8,
-      color: "#fc8181",
-      "text-rotation": "autorotate",
-      "text-margin-y": -9,
-      "text-outline-color": "#0f1218",
-      "text-outline-width": 2,
-    },
-  },
-  { selector: ".dimmed", style: { opacity: 0.1 } },
-  { selector: ".searchHide", style: { display: "none" } },
-  { selector: ".relOff", style: { display: "none" } },
-  {
-    selector: "node.highlighted",
-    style: { "border-width": 3, "border-color": "#ffffff" },
-  },
-];
-
-for (const [nt, s] of Object.entries(NODE_STYLE)) {
-  style.push({
-    selector: `node[ntype = "${nt}"]`,
-    style: {
-      "background-color": s.color,
-      shape: s.shape,
-      width: s.size,
-      height: s.size,
-      "font-size": nt === "Contract" ? 11 : 9.5,
-      "font-weight": nt === "Contract" ? 700 : 400,
-    },
-  });
-}
-for (const [rel, s] of Object.entries(EDGE_STYLE)) {
-  const st = {
-    "line-color": s.color,
-    "target-arrow-color": s.color,
-  };
-  if (s.width) st.width = s.width;
-  if (s.dash) st["line-style"] = "dashed";
-  if (s.label) st.label = s.label;
-  style.push({ selector: `edge[rel = "${rel}"]`, style: st });
-}
-
-/* ---------- cytoscape ---------- */
-const cy = cytoscape({
-  container: document.getElementById("cy"),
-  elements,
-  style,
-  layout: { name: "cose", animate: false, fit: true },
-  wheelSensitivity: 0.25,
-});
-
-/* ---------- header / legend / toggles ---------- */
-const labelEl = document.getElementById("label-badge");
-if (CFG.graph.label === null || CFG.graph.label === undefined) {
-  labelEl.textContent = "unlabeled";
-} else {
-  labelEl.textContent = "label: " + (LABEL_TEXT(CFG.graph.label));
-  labelEl.classList.add(CFG.graph.label === 1 ? "vulnerable" : "safe");
-}
-function LABEL_TEXT(v) {
-  return v === 1 ? "vulnerable (1)" : v === 0 ? "safe (0)" : String(v);
-}
-document.getElementById("stats").textContent =
-  `${CFG.graph.nodes.length} nodes · ${CFG.graph.edges.length} edges`;
-
-const nodeLegend = document.getElementById("node-legend");
-for (const [nt, s] of Object.entries(NODE_STYLE)) {
-  const n = CFG.graph.node_stats[nt] || 0;
-  const row = document.createElement("div");
-  row.className = "legend-row";
-  row.innerHTML =
-    `<span class="swatch" style="background:${s.color}"></span>` +
-    `<span>${nt}</span><span class="count">${n}</span>`;
-  nodeLegend.appendChild(row);
-}
-
-const relOn = {};
-const edgeToggles = document.getElementById("edge-toggles");
-const orderedRels = Object.keys(EDGE_STYLE).filter(
-  r => (CFG.graph.edge_stats[r] || 0) > 0
-);
-for (const rel of orderedRels) {
-  relOn[rel] = !CFG.defaultOff.includes(rel);
-  const s = EDGE_STYLE[rel];
-  const row = document.createElement("div");
-  row.className = "toggle-row";
-  const cb = document.createElement("input");
-  cb.type = "checkbox";
-  cb.checked = relOn[rel];
-  cb.id = "rel-" + rel;
-  const lb = document.createElement("label");
-  lb.htmlFor = cb.id;
-  lb.innerHTML =
-    `<span class="line-swatch" style="border-top-color:${s.color}` +
-    `${s.dash ? "; border-top-style:dashed" : ""}"></span> ${rel}`;
-  const cnt = document.createElement("span");
-  cnt.className = "count";
-  cnt.textContent = CFG.graph.edge_stats[rel];
-  cb.addEventListener("change", () => {
-    relOn[rel] = cb.checked;
-    applyRelVisibility();
-  });
-  row.append(cb, lb, cnt);
-  edgeToggles.appendChild(row);
-}
-function applyRelVisibility() {
-  for (const [rel, on] of Object.entries(relOn)) {
-    cy.edges(`[rel = "${rel}"]`).forEach(e => e.toggleClass("relOff", !on));
-  }
-}
-applyRelVisibility();
-
-/* ---------- details panel ---------- */
-const details = document.getElementById("details");
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, c =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
-function showNode(node) {
-  const d = node.data();
-  const s = NODE_STYLE[d.ntype] || { color: "#718096" };
-  const rows = (d.features || [])
-    .map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`)
-    .join("");
-  details.innerHTML =
-    `<span class="kind" style="background:${s.color}">${esc(d.ntype)}</span>` +
-    `<div class="name">${esc(d.name)}</div>` +
-    (rows ? `<table>${rows}</table>`
-          : `<div class="desc">All model features at default values.</div>`);
-}
-function showEdge(edge) {
-  const rel = edge.data("rel");
-  const s = EDGE_STYLE[rel] || { color: "#718096" };
-  const src = edge.source().data("name");
-  const dst = edge.target().data("name");
-  details.innerHTML =
-    `<span class="kind" style="background:${s.color}; color:#0f1218">${esc(rel)}</span>` +
-    `<div class="name">${esc(src)}<br>→ ${esc(dst)}</div>` +
-    (REL_DESC[rel] ? `<div class="desc">${esc(REL_DESC[rel])}</div>` : "");
-}
-function clearDetails() {
-  details.innerHTML = `<span class="empty">Select a node or an edge.</span>`;
-}
-cy.on("mouseover", "node", e => {
-  cy.elements().addClass("dimmed");
-  e.target.closedNeighborhood().removeClass("dimmed");
-  e.target.addClass("highlighted");
-});
-cy.on("mouseout", "node", e => {
-  cy.elements().removeClass("dimmed");
-  e.target.removeClass("highlighted");
-});
-cy.on("tap", "node", e => showNode(e.target));
-cy.on("tap", "edge", e => showEdge(e.target));
-cy.on("tap", evt => { if (evt.target === cy) clearDetails(); });
-
-/* ---------- search ---------- */
-const search = document.getElementById("search");
-search.addEventListener("input", () => {
-  const q = search.value.trim().toLowerCase();
-  cy.nodes().forEach(n => {
-    const hit = !q ||
-      n.data("name").toLowerCase().includes(q) ||
-      n.data("label").toLowerCase().includes(q);
-    n.toggleClass("searchHide", !hit);
-  });
-  cy.edges().forEach(e => {
-    e.toggleClass("searchHide",
-      e.source().hasClass("searchHide") || e.target().hasClass("searchHide"));
-  });
-  if (q) cy.fit();
-});
-
-/* ---------- toolbar ---------- */
-document.querySelectorAll("button[data-layout]").forEach(btn => {
-  btn.addEventListener("click", () => {
-    const name = btn.dataset.layout;
-    const opts = { name, animate: false, fit: true };
-    if (name === "breadthfirst") {
-      Object.assign(opts, { directed: true, spacingFactor: 1.25 });
-    } else if (name === "cose") {
-      Object.assign(opts, {
-        idealEdgeLength: 95, nodeRepulsion: 6000, gravity: 0.25, numIter: 400,
-      });
-    } else if (name === "concentric") {
-      Object.assign(opts, {
-        minNodeSpacing: 26, levelWidth: () => 2,
-        concentric: n => n.degree(),
-      });
-    }
-    cy.layout(opts).run();
-  });
-});
-document.getElementById("fit").addEventListener("click", () => cy.fit());
-document.getElementById("png").addEventListener("click", () => {
-  const a = document.createElement("a");
-  a.href = cy.png({ full: true, bg: "#0f1218", scale: 2 });
-  a.download = (CFG.title || "graph").replace(/[^\w.-]+/g, "_") + ".png";
-  a.click();
-});
-new ResizeObserver(() => cy.resize()).observe(document.getElementById("cy"));
-// __APP_END__
-</script>
-</body>
-</html>
-"""
-
 
 def render_html(title: str, cfg: Dict[str, Any]) -> str:
-    if not VENDOR_JS.is_file():
-        sys.exit(
-            f"error: missing {VENDOR_JS} (vendored Cytoscape.js). "
-            "Restore vendor/cytoscape.min.js to generate visualizations."
-        )
+    for required in (VENDOR_JS, TEMPLATE_PATH):
+        if not required.is_file():
+            sys.exit(
+                f"error: missing {required}. "
+                "Restore vendor/cytoscape.min.js and visualize_template.html "
+                "to generate visualizations."
+            )
     lib = VENDOR_JS.read_text(encoding="utf-8")
+    template = TEMPLATE_PATH.read_text(encoding="utf-8")
     cfg_json = (
         json.dumps(cfg, separators=(",", ":"))
         .replace("</", "<\\/")          # keep JSON inside <script> safe
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
-    html = TEMPLATE
+    html = template
     html = html.replace("/*__CYTOSCAPE__*/", lib)
     html = html.replace("/*__CFG_JSON__*/", cfg_json)
     html = html.replace("__TITLE__", title.replace("&", "&amp;").replace("<", "&lt;"))
@@ -679,6 +345,8 @@ def main() -> None:
         "nodeStyle": NODE_STYLE,
         "edgeStyle": EDGE_STYLE,
         "relDesc": REL_DESC,
+        "relGroups": REL_GROUPS,
+        "groupOrder": GROUP_ORDER,
         "defaultOff": sorted(DEFAULT_OFF),
     }
     title = Path(target).name

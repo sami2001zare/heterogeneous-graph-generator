@@ -61,25 +61,43 @@ python visualize.py contracts/Vault.sol --serve    # serve on http://0.0.0.0:876
 ## Visualizer (`visualize.py`)
 
 Renders any graph as a **single self-contained HTML file** (Cytoscape.js is
-vendored in `vendor/` and embedded — no network needed to open it).
+vendored in `vendor/` and embedded — no network needed to open it). The page
+is built from `visualize_template.html`.
 
-- **Highlighting:** `CAN_REENTER` edges are red/thick with a dashed animated
-  glow; `DEFERRED_UPDATE` edges are amber/dashed — the two derived relations
-  that matter for reentrancy stand out immediately.
-- **Controls:** search box (dims non-matching nodes, Enter jumps to the
-  first hit), per-relation checkboxes (dense relations like `INTERFERES` are
-  off by default), layout switcher (`cose` / `breadthfirst` / `circle` /
-  `concentric`), PNG export, hover-to-isolate-neighborhood.
-- **Details panel:** click a node or edge to see decoded features —
-  function names, state-variable names, call-site ids, and the boolean/count
-  feature values spelled out (e.g. `can_reenter: yes`).
-- Node labels come from `meta["node_names"]` when present (graphs saved by
-  the current builder); legacy `.pt` files without meta still render with
-  generic `Type #i` labels.
+Three-panel layout:
+
+- **Left — search + legends:** find nodes by name; toggle node types and
+  relations on/off with counts. Relations are grouped (*Derived — reentrancy
+  signals*, *Call structure*, *Containment*, *Data flow (dense)*), and dense
+  relations (`READS`/`WRITES`/`INTERFERES`) start unchecked so the first
+  view stays readable. Hovering a legend row spotlights that group on the
+  canvas.
+- **Center — canvas:** shape **and** color encode node types; key relations
+  are labeled on the edges (`can re-enter`, `deferred write`, `calls`, …)
+  with a *Show all edge labels* option for the rest. `CAN_REENTER` is
+  red/thick, `DEFERRED_UPDATE` amber/dashed. Hover previews a neighborhood
+  with a tooltip, click pins the selection, double-click zooms to a node,
+  `Esc` clears. Four layouts (force-directed / top-down / circle /
+  concentric) plus PNG export.
+- **Right — details:** click any node or edge. Nodes show their type, a
+  clickable **Connections** list (grouped by relation, jumps the selection
+  through the graph) and decoded model features; edges show their
+  description plus any other relations between the same pair of nodes.
+
+Node labels come from `meta["node_names"]` when present (graphs saved by
+the current builder); legacy `.pt` files without meta still render with
+generic `Type #i` labels.
 
 
-`contracts/` contains a vulnerable contract (`Vault.sol`, label 1) and a
-safe counterpart (`SafeVault.sol`, label 0).
+## Example contracts (`contracts/`)
+
+| File | Label | What it exercises |
+|---|---|---|
+| `Vault.sol` | 1 (vulnerable) | minimal reentrancy: `this.onWithdraw` before the balance write |
+| `SafeVault.sol` | 0 (safe) | checks-effects-interactions, no deferred write |
+| `MilestoneEscrow.sol` | 1 (vulnerable) | interface + abstract base (`INHERITS`), modifiers, enums, structs, mappings, events, loops, `receive`/`fallback`, internal calls, a resolved self-hook (`CAN_REENTER` → `beforeRelease`, 3× `DEFERRED_UPDATE`) and an unresolved low-level payout call |
+
+All three build through the same pipeline and are used by `train.py`.
 
 ## Tests / known limitations
 

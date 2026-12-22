@@ -4,10 +4,16 @@ xreentrancy_graph.py
 Structural heterogeneous graph builder for cross-contract reentrancy.
 
 This implements the base schema:
-  Nodes: Contract, Function, StateVariable, ExternalCallSite
+  Nodes: Contract, Function, StateVariable, ExternalCallSite,
+         ExternalTarget (synthetic sink for unresolved / out-of-scope calls)
   Edges: HAS_FUNCTION, HAS_STATE, INHERITS, CALLS_INTERNAL,
-         HAS_EXTERNAL_CALL, CALLS, READS, WRITES, INTERFERES,
-         CAN_REENTER, DEFERRED_UPDATE
+         HAS_EXTERNAL_CALL, CALLS, CALLS_UNKNOWN, READS, WRITES,
+         INTERFERES, CAN_REENTER, DEFERRED_UPDATE
+
+``build()`` can additionally run Slither's reentrancy detectors to attach
+distant supervision (``meta["weak"]``): a weak graph label, per-detector
+counts, the flagged victim functions, and weak labels for every derived
+CAN_REENTER edge — used by ``evaluate_derivation.py`` as a baseline.
 
 It does NOT yet model:
   - deployed contract instance / proxy storage context
@@ -40,7 +46,7 @@ _EXTERNAL_IR_NAMES = {"HighLevelCall", "LowLevelCall", "Send", "Transfer"}
 #     graph's edges (e.g. CAN_REENTER) or nodes.
 #   * ``HGTConv`` fixes its edge-type parameterization from the metadata it
 #     was constructed with — an unseen edge type raises KeyError.
-NODE_TYPES = ("Contract", "Function", "StateVariable", "ExternalCallSite")
+NODE_TYPES = ("Contract", "Function", "StateVariable", "ExternalCallSite", "ExternalTarget")
 
 EDGE_TYPES = (
     ("Contract", "HAS_FUNCTION", "Function"),
@@ -49,6 +55,7 @@ EDGE_TYPES = (
     ("Function", "CALLS_INTERNAL", "Function"),
     ("Function", "HAS_EXTERNAL_CALL", "ExternalCallSite"),
     ("ExternalCallSite", "CALLS", "Function"),
+    ("ExternalCallSite", "CALLS_UNKNOWN", "ExternalTarget"),
     ("Function", "READS", "StateVariable"),
     ("Function", "WRITES", "StateVariable"),
     ("Function", "INTERFERES", "Function"),
@@ -62,6 +69,7 @@ NODE_FEATURE_DIMS = {
     "Function": 16,
     "StateVariable": 8,
     "ExternalCallSite": 8,
+    "ExternalTarget": 2,
 }
 
 
@@ -139,6 +147,40 @@ def external_calls_in_node(node: Any) -> List[Any]:
     return [ir for ir in getattr(node, "irs", []) if is_external_ir(ir)]
 
 
+def destination_key(ir: Any, node: Any) -> str:
+    """Readable identity of an unresolved call destination.
+
+    ``Send``/``Transfer`` expose their recipient as a ``TMP_*`` temporary;
+    resolve it through the op that defines the temporary (e.g. a
+    ``TypeConversion`` of ``msg.sender``) so external-target nodes get
+    meaningful names instead of ``TMP_3``.
+    """
+    dest = getattr(ir, "destination", None)
+    if dest is None:
+        return "<external>"
+
+    text = str(dest)
+    if text.startswith("TMP_") or "object at 0x" in text:
+        for other in getattr(node, "irs", []):
+            if getattr(other, "lvalue", None) is not dest:
+                continue
+            for attr in ("variable", "rvalue"):
+                val = getattr(other, attr, None)
+                if val is None:
+                    continue
+                candidate = str(val)
+                if "object at 0x" not in candidate and not candidate.startswith("TMP_"):
+                    text = candidate
+                    break
+            if not text.startswith("TMP_") and "object at 0x" not in text:
+                break
+
+    text = " ".join(text.split())
+    if not text or "object at 0x" in text:
+        return f"<{call_type_name(ir)}>"
+    return text[:80]
+
+
 def reachable_state_writes_after(start_node: Any) -> Dict[str, Any]:
     """
     Approximate 'effect after interaction': collect state-variable writes
@@ -193,12 +235,96 @@ class CrossContractReentrancyGraphBuilder:
             for contract in compilation_unit.contracts
         ]
 
+    def _collect_weak_labels(self) -> Dict[str, Any]:
+        """Run Slither's reentrancy detectors for distant supervision.
+
+        Strict detectors (``reentrancy-eth``, ``reentrancy-no-eth``) define
+        the weak graph label and victim set; the benign/events detectors are
+        recorded for information only. Detector failures never break graph
+        building — they are reported under ``errors``.
+        """
+        from slither.detectors.reentrancy.reentrancy_eth import ReentrancyEth
+        from slither.detectors.reentrancy.reentrancy_read_before_write import (
+            ReentrancyReadBeforeWritten,
+        )
+        from slither.detectors.reentrancy.reentrancy_benign import ReentrancyBenign
+        from slither.detectors.reentrancy.reentrancy_events import ReentrancyEvent
+
+        strict_classes = (ReentrancyEth, ReentrancyReadBeforeWritten)
+        detectors = (
+            (ReentrancyEth, "reentrancy-eth"),
+            (ReentrancyReadBeforeWritten, "reentrancy-no-eth"),
+            (ReentrancyBenign, "reentrancy-benign"),
+            (ReentrancyEvent, "reentrancy-events"),
+        )
+
+        counts: Dict[str, int] = {arg: 0 for _, arg in detectors}
+        findings: List[Dict[str, Any]] = []
+        victims: set = set()
+        errors: List[str] = []
+        strict_ran = False
+
+        for compilation_unit in self.slither.compilation_units:
+            for cls, arg in detectors:
+                try:
+                    det = cls(compilation_unit, self.slither, logger=None)
+                    det.detect()  # populates per-node reentrancy context
+                    structured = det.find_reentrancies()
+                except Exception as exc:  # noqa: BLE001 — degrade, never crash
+                    errors.append(f"{arg}: {type(exc).__name__}: {exc}")
+                    continue
+                if cls in strict_classes:
+                    strict_ran = True
+                seen = set()
+                for key, values in structured.items():
+                    fn = getattr(key, "function", None)
+                    if fn is None:
+                        continue
+                    fid = function_id(fn)
+                    seen.add(fid)
+                    variables = sorted(
+                        {
+                            state_variable_key(v.variable)
+                            for v in values
+                            if getattr(v, "variable", None) is not None
+                        }
+                    )
+                    findings.append(
+                        {"detector": arg, "function": fid, "variables": variables}
+                    )
+                    if cls in strict_classes:
+                        victims.add(fid)
+                counts[arg] += len(seen)
+
+        graph_label: Optional[int]
+        if victims:
+            graph_label = 1
+        elif strict_ran:
+            graph_label = 0
+        else:
+            graph_label = None  # strict detectors failed — unknown, not safe
+
+        return {
+            "graph_label": graph_label,
+            "detectors": counts,
+            "victims": sorted(victims),
+            "findings": findings,
+            "errors": errors,
+        }
+
     def build(
         self,
         function_labels: Optional[Dict[str, int]] = None,
         graph_label: Optional[int] = None,
         broaden_unresolved_calls_to_contract: bool = True,
+        weak_labels: bool = True,
     ) -> Tuple[HeteroData, Dict[str, Any]]:
+        # ------------------------------------------------------------------
+        # 0. Distant supervision (Slither reentrancy detectors)
+        # ------------------------------------------------------------------
+        weak = self._collect_weak_labels() if weak_labels else None
+        weak_victims = set(weak["victims"]) if weak else set()
+
         # ------------------------------------------------------------------
         # 1. Collect nodes
         # ------------------------------------------------------------------
@@ -285,6 +411,13 @@ class CrossContractReentrancyGraphBuilder:
                     )
 
         call_site_idx = {cs["id"]: i for i, cs in enumerate(call_sites)}
+
+        # Synthetic external targets for call sites whose destination is
+        # unresolved or outside the analyzed code (keyed by destination
+        # expression / contract name, in first-seen order).
+        external_targets: List[str] = []
+        external_target_idx: Dict[str, int] = {}
+        external_target_counts: Dict[str, int] = defaultdict(int)
 
         # ------------------------------------------------------------------
         # 3. Build base edges
@@ -389,6 +522,27 @@ class CrossContractReentrancyGraphBuilder:
                             cs_idx,
                             function_idx[id(candidate)],
                         )
+            else:
+                # Unresolved or out-of-scope destination (e.g. msg.sender,
+                # an address parameter, or a contract we don't index):
+                # point at a synthetic ExternalTarget node instead of
+                # dead-ending the call site.
+                key = (
+                    cs["dest_contract"]
+                    if cs["dest_contract"]
+                    else destination_key(cs["ir"], cs["node"])
+                )
+                if key not in external_target_idx:
+                    external_target_idx[key] = len(external_targets)
+                    external_targets.append(key)
+                external_target_counts[key] += 1
+                add_edge(
+                    "ExternalCallSite",
+                    "CALLS_UNKNOWN",
+                    "ExternalTarget",
+                    cs_idx,
+                    external_target_idx[key],
+                )
 
         # State reads / writes
         read_count: Dict[str, int] = defaultdict(int)
@@ -468,6 +622,9 @@ class CrossContractReentrancyGraphBuilder:
         # ------------------------------------------------------------------
         # CAN_REENTER: victim function -> re-entry candidate function
         # DEFERRED_UPDATE: external call site -> state variable written after call
+        # can_reenter_labels[i] is the weak label for CAN_REENTER edge i
+        # (1 = Slither's reentrancy-eth/no-eth also flags the victim).
+        can_reenter_labels: List[int] = []
         for cs in call_sites:
             victim = cs["owner"]
             victim_idx = function_idx[id(victim)]
@@ -503,6 +660,9 @@ class CrossContractReentrancyGraphBuilder:
                     "Function",
                     victim_idx,
                     target_idx,
+                )
+                can_reenter_labels.append(
+                    1 if function_id(victim) in weak_victims else 0
                 )
 
                 cs_idx = call_site_idx[cs["id"]]
@@ -615,6 +775,12 @@ class CrossContractReentrancyGraphBuilder:
                 float(cs["dest_contract"] is not None),
             ]
 
+        def external_target_feature(key: str, count: int) -> List[float]:
+            return [
+                _clip(count, 16),
+                float("msg.sender" in key or "tx.origin" in key),
+            ]
+
         # ------------------------------------------------------------------
         # 7. Create HeteroData (with the full canonical schema)
         # ------------------------------------------------------------------
@@ -627,6 +793,10 @@ class CrossContractReentrancyGraphBuilder:
             "Function": [function_feature(f) for f in functions],
             "StateVariable": [state_var_feature(v) for v in state_vars],
             "ExternalCallSite": [call_site_feature(cs) for cs in call_sites],
+            "ExternalTarget": [
+                external_target_feature(key, external_target_counts[key])
+                for key in external_targets
+            ],
         }
         for node_type in NODE_TYPES:
             rows = node_rows[node_type]
@@ -674,7 +844,16 @@ class CrossContractReentrancyGraphBuilder:
                 "Function": [function_id(f) for f in functions],
                 "StateVariable": [state_variable_key(v) for v in state_vars],
                 "ExternalCallSite": [cs["id"] for cs in call_sites],
+                "ExternalTarget": list(external_targets),
             },
+            # Distant supervision from Slither's reentrancy detectors
+            # (None when weak_labels=False). "can_reenter_edge_labels" is
+            # parallel to the CAN_REENTER edge_index columns.
+            "weak": (
+                {**weak, "can_reenter_edge_labels": can_reenter_labels}
+                if weak is not None
+                else None
+            ),
         }
 
         return data, meta
@@ -861,7 +1040,9 @@ if __name__ == "__main__":
         etherscan_api_key=args.etherscan_api_key,
     )
     graph, meta = builder.build()
-    torch.save(graph, args.out)
+    # Save data + metadata together so node names and weak labels travel
+    # with the artifact (visualize.py accepts both this and bare HeteroData).
+    torch.save({"data": graph, "meta": meta}, args.out)
 
     print("Saved graph to", args.out)
     print("Node types:", graph.node_types)
@@ -870,3 +1051,11 @@ if __name__ == "__main__":
         print(node_type, graph[node_type].x.shape)
     for edge_type in graph.edge_types:
         print(edge_type, graph[edge_type].edge_index.shape)
+    weak = meta.get("weak")
+    if weak:
+        print(
+            "Weak labels (Slither):",
+            f"graph_label={weak['graph_label']}",
+            f"detectors={weak['detectors']}",
+            f"CAN_REENTER edge labels={weak['can_reenter_edge_labels']}",
+        )

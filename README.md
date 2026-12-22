@@ -7,7 +7,10 @@ Builds a structural **heterogeneous graph** from Solidity contracts (via
 
 ## Schema
 
-Nodes: `Contract`, `Function`, `StateVariable`, `ExternalCallSite`.
+Nodes: `Contract`, `Function`, `StateVariable`, `ExternalCallSite`,
+`ExternalTarget` (synthetic sink for call sites whose destination is
+unresolved or outside the analyzed code — e.g. `msg.sender`, an address
+parameter).
 
 Edges (all always present in every graph, possibly empty — see
 `NODE_TYPES` / `EDGE_TYPES` in `xreentrancy_graph.py`):
@@ -18,6 +21,7 @@ Edges (all always present in every graph, possibly empty — see
 | `INHERITS` | contract → base contract |
 | `CALLS_INTERNAL` | function → function |
 | `HAS_EXTERNAL_CALL`, `CALLS` | function → call site → target function |
+| `CALLS_UNKNOWN` | call site → `ExternalTarget` (unresolved destination) |
 | `READS`, `WRITES` | function → state variable |
 | `INTERFERES` | writer → reader/writer of same state |
 | `CAN_REENTER` | victim → re-entry candidate (derived) |
@@ -56,7 +60,25 @@ python visualize.py contracts/Vault.sol            # writes Vault.html
 python visualize.py graph.pt --out graph.html      # load a saved graph
 python visualize.py contracts/Vault.sol --label 1  # add a graph-level label
 python visualize.py contracts/Vault.sol --serve    # serve on http://0.0.0.0:8765
+
+# Compare our CAN_REENTER derivation against Slither's detectors:
+python evaluate_derivation.py contracts/*.sol
 ```
+
+## Weak labels
+
+`build(weak_labels=True)` (the default) runs Slither's reentrancy detectors
+and stores distant supervision in `meta["weak"]`:
+
+- `graph_label` — 1 if `reentrancy-eth`/`reentrancy-no-eth` flags any
+  function, 0 if the strict detectors ran clean, `None` if they failed;
+- `detectors` / `victims` / `findings` — per-detector unique-function
+  counts, flagged victim functions, and per-finding state variables;
+- `can_reenter_edge_labels` — one 0/1 label per derived `CAN_REENTER` edge
+  (1 = Slither also flags the victim), parallel to the edge_index columns.
+
+`evaluate_derivation.py` aggregates these into a precision/recall/F1
+baseline of our structural derivation vs. Slither.
 
 ## Visualizer (`visualize.py`)
 

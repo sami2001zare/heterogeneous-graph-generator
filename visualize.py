@@ -80,6 +80,10 @@ FEATURE_SPEC: Dict[str, List[Tuple[str, Any]]] = {
         ("target function resolved", "bool"),
         ("destination contract resolved", "bool"),
     ],
+    "ExternalTarget": [
+        ("call sites targeting it", 16),
+        ("target is msg.sender/tx.origin", "bool"),
+    ],
 }
 
 for _nt, _spec in FEATURE_SPEC.items():
@@ -105,6 +109,10 @@ NODE_STYLE = {
         "color": "#9f7aea", "shape": "triangle", "size": 28,
         "desc": "One external call inside a function body",
     },
+    "ExternalTarget": {
+        "color": "#22d3ee", "shape": "hexagon", "size": 26,
+        "desc": "Unresolved / out-of-scope call destination (outside the analyzed code)",
+    },
 }
 
 # short: label drawn on the canvas by default ("" = unlabeled).
@@ -129,6 +137,10 @@ EDGE_STYLE: Dict[str, Dict[str, Any]] = {
     },
     "CALLS": {
         "color": "#319795", "group": "calls", "short": "calls", "all": "calls",
+    },
+    "CALLS_UNKNOWN": {
+        "color": "#8b949e", "dash": True, "group": "calls",
+        "short": "external", "all": "external",
     },
     "READS": {"color": "#38a169", "group": "data", "short": "", "all": "reads"},
     "WRITES": {"color": "#d69e2e", "group": "data", "short": "", "all": "writes"},
@@ -174,6 +186,10 @@ REL_DESC = {
     "CALLS_INTERNAL": "Internal (intra-contract) call.",
     "HAS_EXTERNAL_CALL": "Function contains this external call site.",
     "CALLS": "External call site targets this function.",
+    "CALLS_UNKNOWN": (
+        "Call site targets code outside the analysis scope "
+        "(unresolved recipient or contract)."
+    ),
 }
 
 LABEL_TEXT = {0: "safe", 1: "vulnerable"}

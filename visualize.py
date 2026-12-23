@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -128,11 +128,11 @@ EDGE_STYLE: Dict[str, Dict[str, Any]] = {
         "color": "#4a5568", "group": "containment", "short": "", "all": "declares call",
     },
     "INHERITS": {
-        "color": "#3182ce", "dash": True, "group": "calls",
+        "color": "#3182ce", "dash": True, "group": "calls", "bow": True,
         "short": "inherits", "all": "inherits",
     },
     "CALLS_INTERNAL": {
-        "color": "#805ad5", "group": "calls",
+        "color": "#805ad5", "group": "calls", "bow": True,
         "short": "internal call", "all": "internal call",
     },
     "CALLS": {
@@ -144,9 +144,10 @@ EDGE_STYLE: Dict[str, Dict[str, Any]] = {
     },
     "READS": {"color": "#38a169", "group": "data", "short": "", "all": "reads"},
     "WRITES": {"color": "#d69e2e", "group": "data", "short": "", "all": "writes"},
-    "INTERFERES": {"color": "#b83280", "group": "data", "short": "", "all": "interferes"},
+    "INTERFERES": {"color": "#b83280", "group": "data", "bow": True,
+                   "short": "", "all": "interferes"},
     "CAN_REENTER": {
-        "color": "#f56565", "width": 3.4, "group": "derived",
+        "color": "#f56565", "width": 3.4, "group": "derived", "bow": True,
         "short": "can re-enter", "all": "can re-enter",
     },
     "DEFERRED_UPDATE": {
@@ -196,6 +197,154 @@ LABEL_TEXT = {0: "safe", 1: "vulnerable"}
 
 
 # ---------------------------------------------------------------------------
+# Structured (banded) layout
+# ---------------------------------------------------------------------------
+
+# Column x-positions inside a contract band, and the shared column for
+# external targets. The pad offsets below mirror the pad math in
+# visualize_template.html (PAD_X_L / PAD_X_R / PAD_X_C / PAD_BOTTOM) —
+# keep the two in sync.
+COL_X: Dict[str, float] = {
+    "StateVariable": 140.0,
+    "Contract": 420.0,
+    "Function": 780.0,
+    "ExternalCallSite": 1120.0,
+}
+TARGET_X = 1460.0
+PITCH = 56.0       # vertical spacing between stacked members
+BAND_PAD = 80.0    # clear space above/below a band's member stack
+
+
+def _node_index(node_id: str) -> int:
+    """Numeric suffix of an id like 'Function:12' (builder order)."""
+    try:
+        return int(node_id.rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def compute_structured_layout(
+    graph: Dict[str, Any]
+) -> Tuple[Dict[str, List[float]], Dict[str, str]]:
+    """Deterministic banded layout: returns (positions, parents).
+
+    One horizontal band per contract, base contracts stacked above the
+    contracts that inherit from them. Inside a band, members sit in fixed
+    columns (state variables | contract | functions | call sites) so the
+    dense relations (HAS_FUNCTION, READS/WRITES, HAS_EXTERNAL_CALL, CALLS)
+    only ever span adjacent columns. External targets share a single
+    right-hand column.
+
+    Parents (child -> contract) drive the boxed containers that the
+    template draws via Cytoscape compound nodes.
+    """
+    nodes = graph["nodes"]
+    edges = graph["edges"]
+    ntype = {n["id"]: n["type"] for n in nodes}
+
+    # Parenting from the containment edges.
+    parent: Dict[str, str] = {}
+    fn_owner: Dict[str, str] = {}
+    cs_owner: Dict[str, str] = {}
+    for e in edges:
+        if e["rel"] == "HAS_FUNCTION":
+            parent[e["t"]] = e["s"]
+            fn_owner[e["t"]] = e["s"]
+        elif e["rel"] == "HAS_STATE":
+            parent[e["t"]] = e["s"]
+    for e in edges:
+        if e["rel"] == "HAS_EXTERNAL_CALL":
+            cs_owner[e["t"]] = e["s"]
+            if e["s"] in fn_owner:
+                parent.setdefault(e["t"], fn_owner[e["s"]])
+    parent = {c: p for c, p in parent.items() if c in ntype and p in ntype}
+
+    # Contract order: bases before derived (DFS post-order over INHERITS).
+    bases: Dict[str, List[str]] = defaultdict(list)
+    for e in edges:
+        if e["rel"] == "INHERITS" and e["s"] in ntype and e["t"] in ntype:
+            bases[e["s"]].append(e["t"])
+    order: List[str] = []
+    seen: set = set()
+    visiting: set = set()
+
+    def _visit(cid: str) -> None:
+        if cid in seen or cid in visiting:
+            return
+        visiting.add(cid)
+        for base in bases.get(cid, []):
+            _visit(base)
+        visiting.discard(cid)
+        seen.add(cid)
+        order.append(cid)
+
+    for n in nodes:
+        if n["type"] == "Contract":
+            _visit(n["id"])
+
+    # Members per contract, ordered for readable edge parallelism:
+    # functions in declaration order, call sites under their owner.
+    members: Dict[str, List[str]] = defaultdict(list)
+    for cid, pid in parent.items():
+        if ntype[cid] != "Contract":
+            members[pid].append(cid)
+
+    positions: Dict[str, List[float]] = {}
+    y_cursor = 0.0
+
+    for cid in order:
+        mem = members.get(cid, [])
+        svs = sorted((m for m in mem if ntype[m] == "StateVariable"), key=_node_index)
+        fns = sorted((m for m in mem if ntype[m] == "Function"), key=_node_index)
+        css = sorted(
+            (m for m in mem if ntype[m] == "ExternalCallSite"),
+            key=lambda m: (_node_index(cs_owner.get(m, m)), _node_index(m)),
+        )
+        known = set(svs) | set(fns) | set(css)
+        fns = fns + sorted((m for m in mem if m not in known), key=_node_index)
+
+        n = max(len(fns), len(svs), len(css), 1)
+        stack = (n - 1) * PITCH
+        center = y_cursor + (stack + 2 * BAND_PAD) / 2
+        positions[cid] = [COL_X["Contract"], center]
+
+        def _place(ids: List[str], col: str) -> None:
+            k = len(ids)
+            for i, nid in enumerate(ids):
+                positions[nid] = [
+                    COL_X[col],
+                    center - (k - 1) * PITCH / 2 + i * PITCH,
+                ]
+
+        _place(svs, "StateVariable")
+        _place(fns, "Function")
+        _place(css, "ExternalCallSite")
+        y_cursor += stack + 2 * BAND_PAD
+
+    # External targets: one shared column, vertically centred overall.
+    targets = sorted(
+        (n["id"] for n in nodes if n["type"] == "ExternalTarget"), key=_node_index
+    )
+    for i, tid in enumerate(targets):
+        positions[tid] = [
+            TARGET_X,
+            y_cursor / 2 - (len(targets) - 1) * PITCH / 2 + i * PITCH,
+        ]
+
+    # Defensive: anything unplaced (orphan members) goes below the bands.
+    stray_y = y_cursor + BAND_PAD
+    stray_count: Dict[str, int] = defaultdict(int)
+    for n in nodes:
+        if n["id"] in positions:
+            continue
+        col = n["type"] if n["type"] in COL_X else "Function"
+        positions[n["id"]] = [COL_X[col], stray_y + stray_count[n["type"]] * PITCH]
+        stray_count[n["type"]] += 1
+
+    return positions, parent
+
+
+# ---------------------------------------------------------------------------
 # Graph loading / extraction
 # ---------------------------------------------------------------------------
 
@@ -213,6 +362,17 @@ def load_graph(target: str, label: Optional[int]) -> Tuple[Any, Optional[Dict]]:
 
 
 def short_label(node_type: str, name: str) -> str:
+    """Canvas label, kept short so the structured layout stays readable.
+
+    The full name (contract prefix, parameter types) remains in the node's
+    `name` and is shown in the tooltip and the details panel.
+    """
+    if node_type == "Function" and "(" in name:
+        # "Vault.withdraw(uint256)" -> "withdraw()"
+        return name.split("(")[0].split(".")[-1] + "()"
+    if node_type == "StateVariable" and "." in name:
+        # "Vault.balances" -> "balances"
+        return name.split(".")[-1]
     if node_type == "ExternalCallSite" and "::" in name:
         fn, _node, call = name.split("::", 2)
         fn_short = fn.split("(")[0].split(".")[-1] + "()"
@@ -353,10 +513,13 @@ def main() -> None:
     print(f"Loading {target} …")
     data, meta = load_graph(target, args.label)
     graph = extract(data, meta)
+    positions, parents = compute_structured_layout(graph)
 
     cfg = {
         "title": Path(target).name,
         "graph": graph,
+        "positions": positions,
+        "parents": parents,
         "meta": meta or {},
         "nodeStyle": NODE_STYLE,
         "edgeStyle": EDGE_STYLE,

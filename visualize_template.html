@@ -170,6 +170,7 @@
   <span class="spacer"></span>
   <label class="ctl">Layout
     <select id="layout" title="Graph layout algorithm">
+      <option value="structured" selected>Structured (boxed)</option>
       <option value="cose">Force-directed</option>
       <option value="breadthfirst">Top-down</option>
       <option value="circle">Circle</option>
@@ -206,7 +207,7 @@
 
   <div id="stage">
     <div id="cy"></div>
-    <div id="hint">Scroll to zoom &middot; Drag to pan &middot; Click for details &middot; Esc to clear</div>
+    <div id="hint">One box = one contract &middot; Scroll to zoom &middot; Drag to pan &middot; Click for details &middot; Esc to clear</div>
     <div id="tip" hidden></div>
   </div>
 
@@ -216,6 +217,7 @@
       <div class="empty-state">
         <p><strong>Click a node or an edge</strong> to inspect it here.</p>
         <ul>
+          <li>Each box groups one contract's functions, state and calls</li>
           <li>Hover a node to preview its neighborhood</li>
           <li>Hover a legend row to preview that group</li>
           <li>Double-click a node to zoom to it</li>
@@ -250,10 +252,23 @@ function styleOf(rel) { return EDGE_STYLE[rel] || { color: "#718096" }; }
 function groupOf(rel) { return styleOf(rel).group || "data"; }
 
 /* ---------- elements ---------- */
+const PARENTS = CFG.parents || {};     // child id -> contract id (boxes)
+const POSITIONS = CFG.positions || {}; // structured layout, computed in Python
+const ntypeOf = {};
+CFG.graph.nodes.forEach(n => { ntypeOf[n.id] = n.type; });
+
 const elements = {
-  nodes: CFG.graph.nodes.map(n => ({
-    data: { id: n.id, label: n.label, name: n.name, ntype: n.type },
-  })),
+  // Contract nodes first so compound parents exist before their children.
+  nodes: CFG.graph.nodes
+    .slice()
+    .sort((a, b) =>
+      (a.type === "Contract" ? 0 : 1) - (b.type === "Contract" ? 0 : 1))
+    .map(n => ({
+      data: {
+        id: n.id, label: n.label, name: n.name, ntype: n.type,
+        parent: PARENTS[n.id],
+      },
+    })),
   edges: CFG.graph.edges.map((e, i) => {
     const s = styleOf(e.rel);
     return {
@@ -262,6 +277,8 @@ const elements = {
         slabel: s.short || "",
         flabel: s.all || s.short || "",
       },
+      // same-type relations bow sideways instead of cutting through a stack
+      classes: s.bow && ntypeOf[e.s] === ntypeOf[e.t] ? "bow" : "",
     };
   }),
 };
@@ -336,19 +353,112 @@ style.push(
   { selector: "edge.allLabels", style: { label: "data(flabel)" } }
 );
 
+/* structured layout — compound contract containers, pads, bowed edges.
+   (Specificity of these selectors beats the rules above.) */
+style.push(
+  {
+    selector: 'node[ntype="Contract"]:parent',
+    style: {
+      shape: "round-rectangle",
+      "background-opacity": 0.10,
+      "border-width": 1.5, "border-color": "#4299e1", "border-opacity": 0.5,
+      "text-valign": "top", "text-halign": "left",
+      "text-margin-x": 10, "text-margin-y": 3,
+      "font-size": 13, "font-weight": 700, color: "#4299e1",
+      "text-outline-width": 0,
+    },
+  },
+  {
+    selector: 'node[ntype="Contract"]:parent.highlighted',
+    style: {
+      "border-width": 3, "border-color": "#ffffff", "border-opacity": 0.95,
+    },
+  },
+  {
+    // invisible pads that give each box room around its members' labels
+    selector: "node.pad",
+    style: { opacity: 0, events: false, width: 16, height: 16, label: "" },
+  },
+  {
+    selector: "edge.bow",
+    style: { "curve-style": "unbundled-bezier", "control-point-distance": 70 },
+  },
+);
+
 /* ---------- cytoscape ---------- */
 const cy = cytoscape({
   container: document.getElementById("cy"),
   elements,
   style,
-  layout: {
-    name: "cose", animate: false, fit: true, padding: 40,
-    idealEdgeLength: 120, nodeRepulsion: 9000, gravity: 0.3, numIter: 1000,
-    randomize: false,
-  },
+  layout: { name: "preset", fit: false },
   wheelSensitivity: 0.22,
   minZoom: 0.04, maxZoom: 4,
 });
+
+/* ---------- structured layout helpers ---------- */
+function applyStructuredPositions() {
+  cy.batch(() => {
+    for (const id of Object.keys(POSITIONS)) {
+      const n = cy.getElementById(id);
+      // Parents are derived from their children — setting a parent's
+      // position would translate the whole box instead.
+      if (n.nonempty() && !n.isParent()) {
+        n.position({ x: POSITIONS[id][0], y: POSITIONS[id][1] });
+      }
+    }
+  });
+}
+
+/* Invisible pads size each contract box around its members' labels.
+   Offsets mirror COL_X/BAND_PAD in visualize.py — keep in sync. */
+const PAD_X_L = 56, PAD_X_R = 1204, PAD_X_C = 630, PAD_BOTTOM = 56;
+
+function removePads() { cy.nodes(".pad").remove(); }
+
+function addPads() {
+  cy.batch(() => {
+    removePads();
+    cy.nodes(":parent").forEach(p => {
+      const kids = p.children();
+      if (!kids.length) return;
+      let y1 = Infinity, y2 = -Infinity;
+      kids.forEach(k => {
+        const b = k.boundingBox({ includeLabels: false });
+        y1 = Math.min(y1, b.y1);
+        y2 = Math.max(y2, b.y2);
+      });
+      const cid = p.id();
+      const mk = (suffix, x, y) => {
+        const el = cy.add({
+          group: "nodes",
+          data: { id: `pad:${cid}:${suffix}`, parent: cid,
+                  ntype: "__pad", label: "", name: "" },
+          classes: "pad",
+        });
+        el.position({ x, y });
+      };
+      mk("l", PAD_X_L, (y1 + y2) / 2);
+      mk("r", PAD_X_R, (y1 + y2) / 2);
+      mk("b", PAD_X_C, y2 + PAD_BOTTOM);
+    });
+  });
+}
+
+function setParenting(on) {
+  cy.batch(() => {
+    cy.nodes().forEach(n => {
+      const pid = PARENTS[n.id()];
+      if (on) {
+        if (pid && cy.getElementById(pid).nonempty() &&
+            n.data("parent") !== pid) {
+          n.move({ parent: pid });
+        }
+      } else if (n.data("parent")) {
+        n.move({ parent: null });
+      }
+    });
+  });
+}
 
 /* ---------- header ---------- */
 const labelEl = document.getElementById("label-badge");
@@ -378,8 +488,10 @@ function applyFocus(coll) {
   const keep = coll.isNode()
     ? coll.closedNeighborhood()
     : coll.union(coll.connectedNodes());
+  // containers of kept members stay lit together with their box
+  const keepAll = keep.union(keep.nodes().ancestors());
   cy.elements().addClass("dimmed");
-  keep.removeClass("dimmed");
+  keepAll.removeClass("dimmed");
   if (coll.isNode()) coll.addClass("highlighted");
   else coll.addClass("ehl");
 }
@@ -612,13 +724,33 @@ const search = document.getElementById("search");
 const searchCount = document.getElementById("search-count");
 search.addEventListener("input", () => {
   const q = search.value.trim().toLowerCase();
+  const hit = n => !q ||
+    n.data("name").toLowerCase().includes(q) ||
+    n.data("label").toLowerCase().includes(q);
+
+  // A node passes if it matches, if an ancestor matches (a matched contract
+  // shows its members), or if it is a member of a matched contract; pads
+  // follow their contract so boxes keep their full size.
+  const pass = new Set();
+  if (!q) {
+    cy.nodes().forEach(n => pass.add(n.id()));
+  } else {
+    const direct = cy.nodes().filter(hit);
+    direct.forEach(n => {
+      pass.add(n.id());
+      let p = n.parent();
+      while (p && p.nonempty()) { pass.add(p.id()); p = p.parent(); }
+      if (n.isParent()) n.descendants().forEach(d => pass.add(d.id()));
+    });
+    cy.nodes(":parent").forEach(p => {
+      if (pass.has(p.id())) p.children(".pad").forEach(c => pass.add(c.id()));
+    });
+  }
+
   let hits = 0;
   cy.nodes().forEach(n => {
-    const hit = !q ||
-      n.data("name").toLowerCase().includes(q) ||
-      n.data("label").toLowerCase().includes(q);
-    n.toggleClass("searchHide", !hit);
-    if (q && hit) hits++;
+    n.toggleClass("searchHide", !pass.has(n.id()));
+    if (q && hit(n)) hits++;
   });
   cy.edges().forEach(e => {
     e.toggleClass("searchHide",
@@ -646,6 +778,16 @@ document.addEventListener("keydown", e => {
 
 /* ---------- toolbar ---------- */
 function runLayout(name) {
+  if (name === "structured") {
+    setParenting(true);
+    applyStructuredPositions();
+    addPads();
+    cy.fit(cy.elements(), 40);
+    return;
+  }
+  // Other layouts run on a flat graph; boxes come back via "structured".
+  removePads();
+  setParenting(false);
   const opts = { name, animate: false, fit: true, padding: 40 };
   if (name === "breadthfirst") {
     Object.assign(opts, { directed: true, spacingFactor: 1.4 });
@@ -662,6 +804,7 @@ function runLayout(name) {
   }
   cy.layout(opts).run();
 }
+runLayout("structured");  // initial view: boxed, banded, fitted
 document.getElementById("layout").addEventListener("change", ev => {
   runLayout(ev.target.value);
 });

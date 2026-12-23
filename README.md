@@ -91,6 +91,21 @@ Renders any graph as a **single self-contained HTML file** (Cytoscape.js is
 vendored in `vendor/` and embedded — no network needed to open it). The page
 is built from `visualize_template.html`.
 
+The default **structured layout** keeps heterogeneous graphs legible instead
+of a force-directed hairball: one horizontal *band* per contract (base
+contracts stacked above the contracts that inherit from them), boxed into a
+container so it is always clear which functions, state variables and call
+sites belong to which contract. Inside a band the members sit in fixed
+columns — state variables | contract | functions | call sites — with the
+external targets in a shared right-hand column, so the dense relations only
+span adjacent columns. Same-column relations (`CAN_REENTER`,
+`INTERFERES`, …) bow sideways instead of cutting through a stack, and
+canvas labels are shortened (`withdraw()`, full signatures in the tooltip
+and details). Positions are computed in `visualize.py`
+(`compute_structured_layout`) and applied as a Cytoscape compound-node
+preset; the other layouts are still available from the toolbar (switching
+away drops the boxes, switching back restores them).
+
 Three-panel layout:
 
 - **Left — search + legends:** find nodes by name; toggle node types and
@@ -104,8 +119,8 @@ Three-panel layout:
   with a *Show all edge labels* option for the rest. `CAN_REENTER` is
   red/thick, `DEFERRED_UPDATE` amber/dashed. Hover previews a neighborhood
   with a tooltip, click pins the selection, double-click zooms to a node,
-  `Esc` clears. Four layouts (force-directed / top-down / circle /
-  concentric) plus PNG export.
+  `Esc` clears. Five layouts (structured (boxed) / force-directed /
+  top-down / circle / concentric) plus PNG export.
 - **Right — details:** click any node or edge. Nodes show their type, a
   clickable **Connections** list (grouped by relation, jumps the selection
   through the graph) and decoded model features; edges show their

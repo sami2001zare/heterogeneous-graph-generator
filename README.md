@@ -24,7 +24,7 @@ Edges (all always present in every graph, possibly empty — see
 | `CALLS_UNKNOWN` | call site → `ExternalTarget` (unresolved destination) |
 | `READS`, `WRITES` | function → state variable |
 | `INTERFERES` | writer → reader/writer of same state |
-| `CAN_REENTER` | victim → re-entry candidate (derived) |
+| `CAN_REENTER` | victim → re-entry candidate (derived): a known function with overlapping state, or an `ExternalTarget` when the destination is unknown (e.g. `msg.sender`) |
 | `DEFERRED_UPDATE` | call site → state written after the call (derived) |
 
 ## Setup
@@ -74,11 +74,16 @@ and stores distant supervision in `meta["weak"]`:
   function, 0 if the strict detectors ran clean, `None` if they failed;
 - `detectors` / `victims` / `findings` — per-detector unique-function
   counts, flagged victim functions, and per-finding state variables;
-- `can_reenter_edge_labels` — one 0/1 label per derived `CAN_REENTER` edge
-  (1 = Slither also flags the victim), parallel to the edge_index columns.
+- `can_reenter_edge_labels` — one 0/1 label per derived
+  `CAN_REENTER` Function→Function edge (1 = Slither also flags the victim),
+  parallel to that edge_index's columns;
+- `can_reenter_et_labels` — the same for `CAN_REENTER` Function→ExternalTarget
+  edges (unknown re-entry target).
 
 `evaluate_derivation.py` aggregates these into a precision/recall/F1
-baseline of our structural derivation vs. Slither.
+baseline of our structural derivation vs. Slither. It accepts any list of
+targets (a corpus folder works), records per-target failures instead of
+aborting, and writes a JSON report next to the first target.
 
 ## Visualizer (`visualize.py`)
 

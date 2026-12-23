@@ -8,7 +8,9 @@ This implements the base schema:
          ExternalTarget (synthetic sink for unresolved / out-of-scope calls)
   Edges: HAS_FUNCTION, HAS_STATE, INHERITS, CALLS_INTERNAL,
          HAS_EXTERNAL_CALL, CALLS, CALLS_UNKNOWN, READS, WRITES,
-         INTERFERES, CAN_REENTER, DEFERRED_UPDATE
+         INTERFERES, CAN_REENTER (Function->Function and
+         Function->ExternalTarget for unknown re-entry targets),
+         DEFERRED_UPDATE
 
 ``build()`` can additionally run Slither's reentrancy detectors to attach
 distant supervision (``meta["weak"]``): a weak graph label, per-detector
@@ -25,6 +27,7 @@ It does NOT yet model:
 
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -60,6 +63,7 @@ EDGE_TYPES = (
     ("Function", "WRITES", "StateVariable"),
     ("Function", "INTERFERES", "Function"),
     ("Function", "CAN_REENTER", "Function"),
+    ("Function", "CAN_REENTER", "ExternalTarget"),
     ("ExternalCallSite", "DEFERRED_UPDATE", "StateVariable"),
 )
 
@@ -228,6 +232,12 @@ class CrossContractReentrancyGraphBuilder:
         kwargs: Dict[str, Any] = {}
         if etherscan_api_key:
             kwargs["etherscan_api_key"] = etherscan_api_key
+        # Sandbox solc shim: let `solc --version` report the pragma-matched
+        # compiler (a native solc on PATH ignores this variable).
+        if os.path.isfile(target):
+            os.environ["HGG_SOLC_TARGET"] = os.path.abspath(target)
+        else:
+            os.environ.pop("HGG_SOLC_TARGET", None)
         self.slither = Slither(target, **kwargs)
         self.contracts = [
             contract
@@ -536,6 +546,7 @@ class CrossContractReentrancyGraphBuilder:
                     external_target_idx[key] = len(external_targets)
                     external_targets.append(key)
                 external_target_counts[key] += 1
+                cs["target_key"] = key  # used by the CAN_REENTER derivation
                 add_edge(
                     "ExternalCallSite",
                     "CALLS_UNKNOWN",
@@ -625,6 +636,7 @@ class CrossContractReentrancyGraphBuilder:
         # can_reenter_labels[i] is the weak label for CAN_REENTER edge i
         # (1 = Slither's reentrancy-eth/no-eth also flags the victim).
         can_reenter_labels: List[int] = []
+        can_reenter_et_labels: List[int] = []
         for cs in call_sites:
             victim = cs["owner"]
             victim_idx = function_idx[id(victim)]
@@ -638,6 +650,22 @@ class CrossContractReentrancyGraphBuilder:
                 candidates = [cs["target_fn"]]
             elif cs["dest_contract"] in functions_by_contract:
                 candidates = functions_by_contract[cs["dest_contract"]]
+
+            if not candidates and cs.get("target_key") is not None:
+                # The re-entry target is unknown/out-of-scope (msg.sender, an
+                # address parameter, ...): the external party itself is the
+                # candidate — the classic single-contract reentrancy pattern
+                # (external call, then state update; the attacker re-enters).
+                add_edge(
+                    "Function",
+                    "CAN_REENTER",
+                    "ExternalTarget",
+                    victim_idx,
+                    external_target_idx[cs["target_key"]],
+                )
+                can_reenter_et_labels.append(
+                    1 if function_id(victim) in weak_victims else 0
+                )
 
             for target_fn in candidates:
                 if id(target_fn) not in function_idx:
@@ -848,9 +876,15 @@ class CrossContractReentrancyGraphBuilder:
             },
             # Distant supervision from Slither's reentrancy detectors
             # (None when weak_labels=False). "can_reenter_edge_labels" is
-            # parallel to the CAN_REENTER edge_index columns.
+            # parallel to the CAN_REENTER Function->Function edge_index
+            # columns; "can_reenter_et_labels" is parallel to the
+            # CAN_REENTER Function->ExternalTarget columns.
             "weak": (
-                {**weak, "can_reenter_edge_labels": can_reenter_labels}
+                {
+                    **weak,
+                    "can_reenter_edge_labels": can_reenter_labels,
+                    "can_reenter_et_labels": can_reenter_et_labels,
+                }
                 if weak is not None
                 else None
             ),
@@ -1058,4 +1092,5 @@ if __name__ == "__main__":
             f"graph_label={weak['graph_label']}",
             f"detectors={weak['detectors']}",
             f"CAN_REENTER edge labels={weak['can_reenter_edge_labels']}",
+            f"CAN_REENTER->ExternalTarget labels={weak['can_reenter_et_labels']}",
         )

@@ -7,8 +7,8 @@ This implements the base schema:
   Nodes: Contract, Function, StateVariable, ExternalCallSite,
          ExternalTarget (synthetic sink for unresolved / out-of-scope calls)
   Edges: HAS_FUNCTION, HAS_STATE, INHERITS, CALLS_INTERNAL,
-         HAS_EXTERNAL_CALL, CALLS, CALLS_UNKNOWN, READS, WRITES,
-         INTERFERES, CAN_REENTER (Function->Function and
+         HAS_MODIFIER, HAS_EXTERNAL_CALL, CALLS, CALLS_UNKNOWN, READS,
+         WRITES, INTERFERES, CAN_REENTER (Function->Function and
          Function->ExternalTarget for unknown re-entry targets),
          DEFERRED_UPDATE
 
@@ -56,6 +56,7 @@ EDGE_TYPES = (
     ("Contract", "HAS_STATE", "StateVariable"),
     ("Contract", "INHERITS", "Contract"),
     ("Function", "CALLS_INTERNAL", "Function"),
+    ("Function", "HAS_MODIFIER", "Function"),
     ("Function", "HAS_EXTERNAL_CALL", "ExternalCallSite"),
     ("ExternalCallSite", "CALLS", "Function"),
     ("ExternalCallSite", "CALLS_UNKNOWN", "ExternalTarget"),
@@ -185,10 +186,25 @@ def destination_key(ir: Any, node: Any) -> str:
     return text[:80]
 
 
-def reachable_state_writes_after(start_node: Any) -> Dict[str, Any]:
+# Destinations whose *runtime* target is the caller (i.e. the attacker)
+# regardless of the static type the call was cast to: `Bank(msg.sender).x()`
+# calls whatever the attacker deployed, not the local `Bank` copy.
+ATTACKER_DESTINATIONS = ("msg.sender", "tx.origin")
+
+
+def reachable_state_writes_after(
+    start_node: Any,
+    modifier_users: Optional[Dict[int, List[Any]]] = None,
+) -> Dict[str, Any]:
     """
     Approximate 'effect after interaction': collect state-variable writes
     reachable from the call-site node in the intra-procedural CFG.
+
+    When the walk reaches a modifier's ``_`` placeholder, the body of every
+    function using that modifier runs next — ``modifier_users`` maps
+    ``id(modifier) -> [functions]`` and those functions' nodes join the walk.
+    This is what attributes a call inside a modifier to the state the
+    modified function writes afterwards (modifier bodies run first).
 
     Returns: {state_variable_key: write_node}
     """
@@ -209,6 +225,17 @@ def reachable_state_writes_after(start_node: Any) -> Dict[str, Any]:
 
         for var in getattr(node, "state_variables_written", []):
             writes[state_variable_key(var)] = node
+
+        if modifier_users and str(getattr(node, "type", "")).endswith(
+            "PLACEHOLDER"
+        ):
+            owner = getattr(node, "function", None) or getattr(
+                start_node, "function", None
+            )
+            for user in modifier_users.get(id(owner), []):
+                stack.extend(
+                    un for un in getattr(user, "nodes", []) if un not in visited
+                )
 
         stack.extend(getattr(node, "sons", []))
 
@@ -348,14 +375,16 @@ class CrossContractReentrancyGraphBuilder:
         functions: List[Any] = []
         seen_functions = set()
         for contract in contracts:
-            for fn in getattr(contract, "functions", []):
+            # Modifiers are Function nodes too: their bodies host call sites
+            # (e.g. a `Bank(msg.sender)` guard call) that run in the context
+            # of every function using the modifier, and HAS_MODIFIER needs
+            # the modifier itself as an edge target.
+            for fn in list(getattr(contract, "functions", [])) + list(
+                getattr(contract, "modifiers", [])
+            ):
                 if id(fn) not in seen_functions:
                     seen_functions.add(id(fn))
                     functions.append(fn)
-
-        # Include modifier bodies as callable units? For now they are not
-        # separate Function nodes. Their state effects are captured through
-        # the function that uses them.
 
         state_vars: List[Any] = []
         state_vars_by_key: Dict[str, Any] = {}
@@ -390,6 +419,13 @@ class CrossContractReentrancyGraphBuilder:
             functions_by_contract[cname].append(fn)
             functions_by_name[(cname, _name(fn))].append(fn)
 
+        # id(modifier) -> functions using it: a call inside a modifier
+        # executes in the context of every one of those functions.
+        modifier_users: Dict[int, List[Any]] = defaultdict(list)
+        for fn in functions:
+            for mod in getattr(fn, "modifiers", []):
+                modifier_users[id(mod)].append(fn)
+
         # ------------------------------------------------------------------
         # 2. Collect external call sites
         # ------------------------------------------------------------------
@@ -414,6 +450,7 @@ class CrossContractReentrancyGraphBuilder:
                             "node": node,
                             "ir": ir,
                             "call_type": call_type_name(ir),
+                            "dest_key": destination_key(ir, node),
                             "dest_contract": dest_contract,
                             "target_name": target_name,
                             "target_fn": target_fn,
@@ -495,6 +532,19 @@ class CrossContractReentrancyGraphBuilder:
                                 function_idx[id(target)],
                             )
 
+        # Function -> its modifiers: execution context. A modifier's call
+        # sites belong to every function that uses the modifier.
+        for fn in functions:
+            for mod in getattr(fn, "modifiers", []):
+                if id(fn) in function_idx and id(mod) in function_idx:
+                    add_edge(
+                        "Function",
+                        "HAS_MODIFIER",
+                        "Function",
+                        function_idx[id(fn)],
+                        function_idx[id(mod)],
+                    )
+
         # Function -> external call site -> target function
         for cs in call_sites:
             owner_idx = function_idx[id(cs["owner"])]
@@ -540,13 +590,32 @@ class CrossContractReentrancyGraphBuilder:
                 key = (
                     cs["dest_contract"]
                     if cs["dest_contract"]
-                    else destination_key(cs["ir"], cs["node"])
+                    else cs["dest_key"]
                 )
                 if key not in external_target_idx:
                     external_target_idx[key] = len(external_targets)
                     external_targets.append(key)
                 external_target_counts[key] += 1
                 cs["target_key"] = key  # used by the CAN_REENTER derivation
+                add_edge(
+                    "ExternalCallSite",
+                    "CALLS_UNKNOWN",
+                    "ExternalTarget",
+                    cs_idx,
+                    external_target_idx[key],
+                )
+
+            # A call cast onto msg.sender/tx.origin keeps its static CALLS
+            # edge, but the *runtime* destination is the caller — expose it
+            # as an unknown target too so the derivation can treat it as an
+            # attacker-controlled re-entry candidate.
+            if "target_key" not in cs and cs["dest_key"] in ATTACKER_DESTINATIONS:
+                key = cs["dest_key"]
+                if key not in external_target_idx:
+                    external_target_idx[key] = len(external_targets)
+                    external_targets.append(key)
+                external_target_counts[key] += 1
+                cs["target_key"] = key
                 add_edge(
                     "ExternalCallSite",
                     "CALLS_UNKNOWN",
@@ -638,34 +707,56 @@ class CrossContractReentrancyGraphBuilder:
         can_reenter_labels: List[int] = []
         can_reenter_et_labels: List[int] = []
         for cs in call_sites:
-            victim = cs["owner"]
-            victim_idx = function_idx[id(victim)]
-
-            deferred_writes = reachable_state_writes_after(cs["node"])
+            deferred_writes = reachable_state_writes_after(
+                cs["node"], modifier_users
+            )
             if not deferred_writes:
                 continue
+
+            # DEFERRED_UPDATE: effects-after-interaction — every call site
+            # with post-call state writes gets an edge per written variable,
+            # independent of whether a re-entry candidate is known.
+            cs_idx = call_site_idx[cs["id"]]
+            for var_key in deferred_writes:
+                if var_key in state_var_idx:
+                    add_edge(
+                        "ExternalCallSite",
+                        "DEFERRED_UPDATE",
+                        "StateVariable",
+                        cs_idx,
+                        state_var_idx[var_key],
+                    )
+
+            # A call inside a modifier runs in the context of every function
+            # using that modifier — those functions are the victims.
+            victims = modifier_users.get(id(cs["owner"])) or [cs["owner"]]
 
             candidates: List[Any] = []
             if cs["target_fn"] is not None:
                 candidates = [cs["target_fn"]]
             elif cs["dest_contract"] in functions_by_contract:
                 candidates = functions_by_contract[cs["dest_contract"]]
+            if cs["dest_key"] in ATTACKER_DESTINATIONS:
+                # Bank(msg.sender): the runtime destination is the attacker,
+                # not the statically resolved function.
+                candidates = []
 
             if not candidates and cs.get("target_key") is not None:
                 # The re-entry target is unknown/out-of-scope (msg.sender, an
                 # address parameter, ...): the external party itself is the
                 # candidate — the classic single-contract reentrancy pattern
                 # (external call, then state update; the attacker re-enters).
-                add_edge(
-                    "Function",
-                    "CAN_REENTER",
-                    "ExternalTarget",
-                    victim_idx,
-                    external_target_idx[cs["target_key"]],
-                )
-                can_reenter_et_labels.append(
-                    1 if function_id(victim) in weak_victims else 0
-                )
+                for victim in victims:
+                    add_edge(
+                        "Function",
+                        "CAN_REENTER",
+                        "ExternalTarget",
+                        function_idx[id(victim)],
+                        external_target_idx[cs["target_key"]],
+                    )
+                    can_reenter_et_labels.append(
+                        1 if function_id(victim) in weak_victims else 0
+                    )
 
             for target_fn in candidates:
                 if id(target_fn) not in function_idx:
@@ -682,27 +773,17 @@ class CrossContractReentrancyGraphBuilder:
                     continue
 
                 target_idx = function_idx[id(target_fn)]
-                add_edge(
-                    "Function",
-                    "CAN_REENTER",
-                    "Function",
-                    victim_idx,
-                    target_idx,
-                )
-                can_reenter_labels.append(
-                    1 if function_id(victim) in weak_victims else 0
-                )
-
-                cs_idx = call_site_idx[cs["id"]]
-                for var_key in overlap:
-                    if var_key in state_var_idx:
-                        add_edge(
-                            "ExternalCallSite",
-                            "DEFERRED_UPDATE",
-                            "StateVariable",
-                            cs_idx,
-                            state_var_idx[var_key],
-                        )
+                for victim in victims:
+                    add_edge(
+                        "Function",
+                        "CAN_REENTER",
+                        "Function",
+                        function_idx[id(victim)],
+                        target_idx,
+                    )
+                    can_reenter_labels.append(
+                        1 if function_id(victim) in weak_victims else 0
+                    )
 
         # ------------------------------------------------------------------
         # 6. Node features

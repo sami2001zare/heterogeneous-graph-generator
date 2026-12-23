@@ -135,6 +135,10 @@ EDGE_STYLE: Dict[str, Dict[str, Any]] = {
         "color": "#805ad5", "group": "calls", "bow": True,
         "short": "internal call", "all": "internal call",
     },
+    "HAS_MODIFIER": {
+        "color": "#667eea", "group": "calls", "bow": True,
+        "short": "modifier", "all": "modifier",
+    },
     "CALLS": {
         "color": "#319795", "group": "calls", "short": "calls", "all": "calls",
     },
@@ -185,6 +189,11 @@ REL_DESC = {
     "HAS_STATE": "Contract declares this state variable.",
     "INHERITS": "Contract inherits from this base contract.",
     "CALLS_INTERNAL": "Internal (intra-contract) call.",
+    "HAS_MODIFIER": (
+        "Function executes with this modifier — the modifier body wraps "
+        "the function body, so its call sites run in this function's "
+        "context."
+    ),
     "HAS_EXTERNAL_CALL": "Function contains this external call site.",
     "CALLS": "External call site targets this function.",
     "CALLS_UNKNOWN": (

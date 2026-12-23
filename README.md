@@ -20,6 +20,7 @@ Edges (all always present in every graph, possibly empty — see
 | `HAS_FUNCTION`, `HAS_STATE` | contract → members |
 | `INHERITS` | contract → base contract |
 | `CALLS_INTERNAL` | function → function |
+| `HAS_MODIFIER` | function → its modifier (execution context: a call inside a modifier runs for every function using it) |
 | `HAS_EXTERNAL_CALL`, `CALLS` | function → call site → target function |
 | `CALLS_UNKNOWN` | call site → `ExternalTarget` (unresolved destination) |
 | `READS`, `WRITES` | function → state variable |
@@ -137,7 +138,7 @@ generic `Type #i` labels.
 |---|---|---|
 | `Vault.sol` | 1 (vulnerable) | minimal reentrancy: `this.onWithdraw` before the balance write |
 | `SafeVault.sol` | 0 (safe) | checks-effects-interactions, no deferred write |
-| `MilestoneEscrow.sol` | 1 (vulnerable) | interface + abstract base (`INHERITS`), modifiers, enums, structs, mappings, events, loops, `receive`/`fallback`, internal calls, a resolved self-hook (`CAN_REENTER` → `beforeRelease`, 3× `DEFERRED_UPDATE`) and an unresolved low-level payout call |
+| `MilestoneEscrow.sol` | 1 (vulnerable) | interface + abstract base (`INHERITS`), modifiers, enums, structs, mappings, events, loops, `receive`/`fallback`, internal calls, a resolved self-hook (`CAN_REENTER` → `beforeRelease`, 7× `DEFERRED_UPDATE`) and an unresolved low-level payout call |
 
 All three build through the same pipeline and are used by `train.py`.
 

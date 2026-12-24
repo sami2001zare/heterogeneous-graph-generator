@@ -25,7 +25,7 @@ Edges (all always present in every graph, possibly empty — see
 | `CALLS_UNKNOWN` | call site → `ExternalTarget` (unresolved destination) |
 | `READS`, `WRITES` | function → state variable |
 | `INTERFERES` | writer → reader/writer of same state |
-| `CAN_REENTER` | victim → re-entry candidate (derived): a known function with overlapping state, or an `ExternalTarget` when the destination is unknown (e.g. `msg.sender`) |
+| `CAN_REENTER` | victim → re-entry candidate (derived): a known function with overlapping state, or an `ExternalTarget` when the destination is unknown/attacker-controlled (`msg.sender`) or the known callee lacks overlapping state — the external form is gated on reading the deferred state before the call |
 | `DEFERRED_UPDATE` | call site → state written after the call (derived) |
 
 ## Setup
@@ -138,7 +138,7 @@ generic `Type #i` labels.
 |---|---|---|
 | `Vault.sol` | 1 (vulnerable) | minimal reentrancy: `this.onWithdraw` before the balance write |
 | `SafeVault.sol` | 0 (safe) | checks-effects-interactions, no deferred write |
-| `MilestoneEscrow.sol` | 1 (vulnerable) | interface + abstract base (`INHERITS`), modifiers, enums, structs, mappings, events, loops, `receive`/`fallback`, internal calls, a resolved self-hook (`CAN_REENTER` → `beforeRelease`, 7× `DEFERRED_UPDATE`) and an unresolved low-level payout call |
+| `MilestoneEscrow.sol` | 1 (vulnerable) | interface + abstract base (`INHERITS`), modifiers, enums, structs, mappings, events, loops, `receive`/`fallback`, internal calls, a resolved self-hook (`CAN_REENTER` → `beforeRelease`, 7× `DEFERRED_UPDATE`), a known-callee callback edge (`CAN_REENTER` → `IArbiter`, via `dispute()`), and an unresolved low-level payout call |
 
 All three build through the same pipeline and are used by `train.py`.
 

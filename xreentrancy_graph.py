@@ -9,8 +9,10 @@ This implements the base schema:
   Edges: HAS_FUNCTION, HAS_STATE, INHERITS, CALLS_INTERNAL,
          HAS_MODIFIER, HAS_EXTERNAL_CALL, CALLS, CALLS_UNKNOWN, READS,
          WRITES, INTERFERES, CAN_REENTER (Function->Function and
-         Function->ExternalTarget for unknown re-entry targets),
-         DEFERRED_UPDATE
+         Function->ExternalTarget for external re-entry targets:
+         unknown/attacker destination or a known callee without
+         overlapping state — gated on reading the deferred state before
+         the call), DEFERRED_UPDATE
 
 ``build()`` can additionally run Slither's reentrancy detectors to attach
 distant supervision (``meta["weak"]``): a weak graph label, per-detector
@@ -19,7 +21,8 @@ CAN_REENTER edge — used by ``evaluate_derivation.py`` as a baseline.
 
 It does NOT yet model:
   - deployed contract instance / proxy storage context
-  - attacker-controlled callback contracts
+  - callback routing through intermediaries beyond one external candidate
+    per call site (e.g. ERC-777 hooks via arbitrary hops)
   - temporal feasibility / transaction trace constraints
   - read-only reentrancy without state writes
   - whole-protocol transitive closure
@@ -39,6 +42,63 @@ from torch_geometric.nn import HGTConv, global_mean_pool
 from slither import Slither
 
 _EXTERNAL_IR_NAMES = {"HighLevelCall", "LowLevelCall", "Send", "Transfer"}
+
+
+def _patch_slither_tuple_unpack() -> None:
+    """Work around a Slither IR bug that aborts tuple-destructuring
+    assignments whose RHS is not a tuple — e.g. ``(bool success, ) =
+    recipient.call.value(x)("")`` in reentrancy_bonus.sol /
+    reentrancy_cross_function.sol: ``_post_assignement_operation``
+    asserts ``isinstance(right, TupleVariable)`` and raises bare
+    AssertionError. Fall back to a single direct assignment when exactly
+    one tuple slot is filled (the common ``(bool x, ) = <bool call>``
+    shape on old ABIs)."""
+    try:
+        from slither.visitors.slithir import expression_to_slithir as e2s
+    except Exception:  # pragma: no cover - Slither layout drift
+        return
+    if getattr(e2s.ExpressionToSlithIR, "_hgg_tuple_fallback", False):
+        return
+    original = e2s.ExpressionToSlithIR._post_assignement_operation
+
+    def patched(self: Any, expression: Any) -> None:
+        # Peek at the child values WITHOUT consuming them: ``get()`` deletes
+        # the context entry (memory optimization), so reading before deciding
+        # and then falling through to the original would raise KeyError.
+        left_expr = expression.expression_left
+        right_expr = expression.expression_right
+        lval = left_expr.context.get(e2s.key) if left_expr is not None else None
+        rval = right_expr.context.get(e2s.key) if right_expr is not None else None
+        if (
+            isinstance(lval, list)
+            and rval is not None
+            and not isinstance(rval, (list, e2s.TupleVariable))
+        ):
+            slots = [item for item in lval if item is not None]
+            if (
+                len(slots) == 1
+                and expression.type
+                and expression.expression_return_type
+            ):
+                e2s.get(left_expr)   # consume, mirroring the original flow
+                right = e2s.get(right_expr)
+                operation = e2s.convert_assignment(
+                    slots[0],
+                    right,
+                    expression.type,
+                    expression.expression_return_type,
+                )
+                operation.set_expression(expression)
+                self._result.append(operation)
+                e2s.set_val(expression, None)
+                return
+        original(self, expression)
+
+    e2s.ExpressionToSlithIR._post_assignement_operation = patched
+    e2s.ExpressionToSlithIR._hgg_tuple_fallback = True
+
+
+_patch_slither_tuple_unpack()
 
 # Canonical graph schema. Every graph produced by ``build()`` contains ALL of
 # these node and edge types (empty tensors when the graph has none), so that
@@ -240,6 +300,110 @@ def reachable_state_writes_after(
         stack.extend(getattr(node, "sons", []))
 
     return writes
+
+
+def _modifier_invocations(node: Any, modifier_ids: set) -> List[Any]:
+    """Modifier functions invoked by statements in ``node``."""
+    out: List[Any] = []
+    for ir in getattr(node, "irs", []):
+        target = getattr(ir, "function", None)
+        if target is not None and id(target) in modifier_ids:
+            out.append(target)
+    return out
+
+
+def _placeholder_node(modifier: Any) -> Any:
+    for node in reversed(list(getattr(modifier, "nodes", []))):
+        if str(getattr(node, "type", "")).endswith("PLACEHOLDER"):
+            return node
+    return None
+
+
+def reachable_state_reads_before(
+    start_node: Any,
+    modifier_users: Optional[Dict[int, List[Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    State-variable reads that can execute before ``start_node``.
+
+    Mirror image of :func:`reachable_state_writes_after`, used to gate the
+    ExternalTarget form of CAN_REENTER the way Slither's eth/no-eth
+    detectors do (read-then-written): a classic reentrancy reads state
+    before the external call and writes it afterwards.
+
+      * walk CFG predecessors within the current function graph;
+      * reaching the entry of a *modifier* graph jumps to every user
+        function's node invoking that modifier (the modifier body runs
+        inside the user's execution);
+      * passing a node that invokes modifiers also walks each modifier's
+        graph backward from its ``_`` placeholder.
+
+    Returns: {state_variable_key: read_node}
+    """
+    modifier_ids = set(modifier_users) if modifier_users else set()
+    reads: Dict[str, Any] = {}
+    visited: set = set()
+    preds_cache: Dict[int, Dict[Any, List[Any]]] = {}
+    inv_cache: Dict[Tuple[int, int], List[Any]] = {}
+    ph_cache: Dict[int, Any] = {}
+
+    def preds_of(ctx: Any) -> Dict[Any, List[Any]]:
+        key = id(ctx)
+        if key not in preds_cache:
+            table: Dict[Any, List[Any]] = defaultdict(list)
+            for node in getattr(ctx, "nodes", []):
+                for son in getattr(node, "sons", []):
+                    table[son].append(node)
+            preds_cache[key] = table
+        return preds_cache[key]
+
+    def invocations_of(user: Any, mod_id: int) -> List[Any]:
+        key = (id(user), mod_id)
+        if key not in inv_cache:
+            inv_cache[key] = [
+                node
+                for node in getattr(user, "nodes", [])
+                if any(
+                    id(target) == mod_id
+                    for target in _modifier_invocations(node, modifier_ids)
+                )
+            ]
+        return inv_cache[key]
+
+    start_fn = getattr(start_node, "function", None)
+    stack: List[Tuple[Any, Any]] = [(start_fn, start_node)]
+
+    while stack:
+        ctx, node = stack.pop()
+        if node is None or (id(ctx), id(node)) in visited:
+            continue
+        visited.add((id(ctx), id(node)))
+
+        for var in getattr(node, "state_variables_read", []):
+            reads[state_variable_key(var)] = node
+
+        predecessors = preds_of(ctx).get(node, [])
+        if predecessors:
+            stack.extend((ctx, pred) for pred in predecessors)
+        elif ctx is not None and id(ctx) in modifier_ids:
+            # Left a modifier graph at its entry: the modifier was invoked
+            # from each user function — continue the backward walk there.
+            for user in modifier_users.get(id(ctx), []):  # type: ignore[union-attr]
+                stack.extend(
+                    (user, invocation)
+                    for invocation in invocations_of(user, id(ctx))
+                )
+
+        if modifier_ids:
+            for target in _modifier_invocations(node, modifier_ids):
+                key = id(target)
+                if key not in ph_cache:
+                    ph_cache[key] = _placeholder_node(target)
+                placeholder = ph_cache[key]
+                if placeholder is not None:
+                    stack.append((target, placeholder))
+
+    return reads
 
 
 def _clip(value: float, cap: float) -> float:
@@ -706,17 +870,100 @@ class CrossContractReentrancyGraphBuilder:
         # (1 = Slither's reentrancy-eth/no-eth also flags the victim).
         can_reenter_labels: List[int] = []
         can_reenter_et_labels: List[int] = []
+
+        # Reverse intra-contract call graph: target -> callers, for
+        # cross-function attribution — F calls G, G owns the external call
+        # site, and F's state is mid-update while it runs (reentrancy_bonus:
+        # getFirstWithdrawalBonus -> withdrawReward -> recipient.call).
+        internal_callers: Dict[int, List[Tuple[Any, Any]]] = defaultdict(list)
+        for fn in functions:
+            for node in getattr(fn, "nodes", []):
+                for ir in getattr(node, "irs", []):
+                    if type(ir).__name__ in (
+                        "InternalCall",
+                        "InternalHighLevelCall",
+                        "InternalLibraryCall",
+                    ):
+                        target = getattr(ir, "function", None)
+                        if target is not None and id(target) != id(fn):
+                            internal_callers[id(target)].append((fn, node))
+
+        function_from_id = {id(f): f for f in functions}
+        deferred_memo: Dict[int, Dict[str, Any]] = {}
+        reads_memo: Dict[int, Dict[str, Any]] = {}
+
+        def deferred_after(node: Any) -> Dict[str, Any]:
+            key = id(node)
+            if key not in deferred_memo:
+                deferred_memo[key] = reachable_state_writes_after(
+                    node, modifier_users
+                )
+            return deferred_memo[key]
+
+        def reads_before(node: Any) -> Dict[str, Any]:
+            key = id(node)
+            if key not in reads_memo:
+                reads_memo[key] = reachable_state_reads_before(
+                    node, modifier_users
+                )
+            return reads_memo[key]
+
         for cs in call_sites:
-            deferred_writes = reachable_state_writes_after(
-                cs["node"], modifier_users
-            )
-            if not deferred_writes:
+            deferred_writes = deferred_after(cs["node"])
+
+            # (victims, effective deferred writes, effective prior reads)
+            # contexts where this call site can re-enter:
+            #   1. the owner itself (call site in a function) or every user
+            #      of the modifier containing it;
+            #   2. cross-function: callers of the owner via internal calls,
+            #      accumulated along the reverse call chain.
+            contexts: List[Tuple[List[Any], Dict[str, Any], Dict[str, Any]]] = []
+            if deferred_writes:
+                owner_victims = modifier_users.get(id(cs["owner"])) or [cs["owner"]]
+                contexts.append(
+                    (owner_victims, deferred_writes, reads_before(cs["node"]))
+                )
+
+            propagated: Dict[int, Tuple[set, set]] = {}
+            if internal_callers:
+                start_id = id(cs["owner"])
+                if start_id in internal_callers:
+                    frontier: List[int] = [start_id]
+                    best: Dict[int, Tuple[set, set]] = {
+                        start_id: (set(deferred_writes), set(reads_before(cs["node"])))
+                    }
+                    while frontier:
+                        nxt: List[int] = []
+                        for gid in frontier:
+                            d_acc, r_acc = best[gid]
+                            for caller, cnode in internal_callers.get(gid, []):
+                                if id(caller) not in function_idx:
+                                    continue
+                                d_new = set(d_acc) | set(deferred_after(cnode))
+                                r_new = set(r_acc) | set(reads_before(cnode))
+                                prev = best.get(id(caller))
+                                if prev is not None and prev[0] >= d_new and prev[1] >= r_new:
+                                    continue
+                                if prev is not None:
+                                    d_new |= prev[0]
+                                    r_new |= prev[1]
+                                best[id(caller)] = (d_new, r_new)
+                                nxt.append(id(caller))
+                        frontier = nxt
+                    propagated = {
+                        gid: (d, r)
+                        for gid, (d, r) in best.items()
+                        if gid != start_id and d
+                    }
+
+            if not contexts and not propagated:
                 continue
 
             # DEFERRED_UPDATE: effects-after-interaction — every call site
             # with post-call state writes gets an edge per written variable,
             # independent of whether a re-entry candidate is known.
             cs_idx = call_site_idx[cs["id"]]
+            emitted_deferred: set = set()
             for var_key in deferred_writes:
                 if var_key in state_var_idx:
                     add_edge(
@@ -726,10 +973,7 @@ class CrossContractReentrancyGraphBuilder:
                         cs_idx,
                         state_var_idx[var_key],
                     )
-
-            # A call inside a modifier runs in the context of every function
-            # using that modifier — those functions are the victims.
-            victims = modifier_users.get(id(cs["owner"])) or [cs["owner"]]
+                emitted_deferred.add(var_key)
 
             candidates: List[Any] = []
             if cs["target_fn"] is not None:
@@ -741,49 +985,87 @@ class CrossContractReentrancyGraphBuilder:
                 # not the statically resolved function.
                 candidates = []
 
-            if not candidates and cs.get("target_key") is not None:
-                # The re-entry target is unknown/out-of-scope (msg.sender, an
-                # address parameter, ...): the external party itself is the
-                # candidate — the classic single-contract reentrancy pattern
-                # (external call, then state update; the attacker re-enters).
-                for victim in victims:
-                    add_edge(
-                        "Function",
-                        "CAN_REENTER",
-                        "ExternalTarget",
-                        function_idx[id(victim)],
-                        external_target_idx[cs["target_key"]],
-                    )
-                    can_reenter_et_labels.append(
-                        1 if function_id(victim) in weak_victims else 0
-                    )
+            resolved = list(contexts)
+            for cid, (d_eff, r_eff) in propagated.items():
+                resolved.append(([function_from_id[cid]], d_eff, r_eff))
 
-            for target_fn in candidates:
-                if id(target_fn) not in function_idx:
-                    continue
+            for victims, d_eff, r_eff in resolved:
+                # propagate caller-side writes into the deferred-update edges
+                for var_key in set(d_eff) - emitted_deferred:
+                    if var_key in state_var_idx:
+                        add_edge(
+                            "ExternalCallSite",
+                            "DEFERRED_UPDATE",
+                            "StateVariable",
+                            cs_idx,
+                            state_var_idx[var_key],
+                        )
+                    emitted_deferred.add(var_key)
 
-                target_vars = set()
-                for var in list(getattr(target_fn, "state_variables_read", [])) + list(
-                    getattr(target_fn, "state_variables_written", [])
-                ):
-                    target_vars.add(state_variable_key(var))
+                # (A) Known re-entry candidate whose state overlaps the
+                # effective deferred writes → Function->Function edge.
+                emitted = False
+                for target_fn in candidates:
+                    if id(target_fn) not in function_idx:
+                        continue
 
-                overlap = set(deferred_writes.keys()) & target_vars
-                if not overlap:
-                    continue
+                    target_vars = set()
+                    for var in list(
+                        getattr(target_fn, "state_variables_read", [])
+                    ) + list(getattr(target_fn, "state_variables_written", [])):
+                        target_vars.add(state_variable_key(var))
 
-                target_idx = function_idx[id(target_fn)]
-                for victim in victims:
-                    add_edge(
-                        "Function",
-                        "CAN_REENTER",
-                        "Function",
-                        function_idx[id(victim)],
-                        target_idx,
-                    )
-                    can_reenter_labels.append(
-                        1 if function_id(victim) in weak_victims else 0
-                    )
+                    overlap = set(d_eff.keys()) & target_vars
+                    if not overlap:
+                        continue
+
+                    emitted = True
+                    target_idx = function_idx[id(target_fn)]
+                    for victim in victims:
+                        add_edge(
+                            "Function",
+                            "CAN_REENTER",
+                            "Function",
+                            function_idx[id(victim)],
+                            target_idx,
+                        )
+                        can_reenter_labels.append(
+                            1 if function_id(victim) in weak_victims else 0
+                        )
+
+                # (B) No in-graph candidate overlapped the deferred writes:
+                # the external destination itself is the re-entry candidate —
+                # the classic pattern (external call, then state update; the
+                # callee or attacker re-enters). Covers unknown destinations
+                # (msg.sender, an address parameter) *and* known callees whose
+                # own state does not overlap (an ERC20 token calling back —
+                # Slither's read-then-written semantics). Gated on a read of
+                # the deferred state before the call, mirroring Slither's
+                # eth/no-eth read-prior criterion, so write-only-after
+                # functions (their "benign" class) stay unflagged.
+                if not emitted:
+                    target_key = cs.get("target_key")
+                    fresh_key = target_key is None
+                    if fresh_key and cs["dest_contract"]:
+                        target_key = cs["dest_contract"]
+                    if target_key is not None and (set(d_eff) & set(r_eff)):
+                        if target_key not in external_target_idx:
+                            external_target_idx[target_key] = len(external_targets)
+                            external_targets.append(target_key)
+                        if fresh_key:
+                            external_target_counts[target_key] += 1
+                        cs["target_key"] = target_key
+                        for victim in victims:
+                            add_edge(
+                                "Function",
+                                "CAN_REENTER",
+                                "ExternalTarget",
+                                function_idx[id(victim)],
+                                external_target_idx[target_key],
+                            )
+                            can_reenter_et_labels.append(
+                                1 if function_id(victim) in weak_victims else 0
+                            )
 
         # ------------------------------------------------------------------
         # 6. Node features
